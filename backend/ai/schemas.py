@@ -64,3 +64,27 @@ class GitHubExportResponse(BaseModel):
     success: bool
     total_created: int
     created_issue_urls: List[str]
+
+    # backend/ai/schemas.py 하단에 추가
+from typing import List, Optional
+from pydantic import BaseModel, Field
+
+class BranchOptionItem(BaseModel):
+    option_id: str = Field(..., description="선택지 식별자 (A, B, C)")
+    title: str = Field(..., description="대안 기술 또는 설계 명칭")
+    description: str = Field(..., description="해당 구현 방식에 대한 구체적 설명")
+    pros: str = Field(..., description="해당 방식 채택 시 핵심 장점")
+    cons: str = Field(..., description="해당 방식 채택 시 고려해야 할 단점이나 리스크")
+    recommended_tools: List[str] = Field(default_factory=list, description="추천 도구 및 라이브러리")
+
+class BranchResponse(BaseModel):
+    stage_name: str = Field(..., description="관문 작업 명칭")
+    options: List[BranchOptionItem] = Field(..., description="3가지 실무 대안 목록")
+
+class BranchOptionRequest(BaseModel):
+    idea: str = "스마트 캠핑카 대여 시스템"
+    parent_step_id: str = "gate-1"
+    parent_title: str = "DB 스키마 및 아키텍처 확정"
+    current_week: Optional[int] = 1
+    team_size: Optional[int] = 4
+    selected_history: Optional[List[str]] = []

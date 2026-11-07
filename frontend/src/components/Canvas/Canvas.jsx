@@ -1,12 +1,41 @@
+<<<<<<< HEAD
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ReactFlow, ReactFlowProvider, Background, BackgroundVariant, MiniMap, addEdge, reconnectEdge, useReactFlow, useViewport, useNodesState, useEdgesState } from '@xyflow/react';
+=======
+import { useCallback, useRef, useState } from 'react';
+import { 
+  ReactFlow, 
+  ReactFlowProvider, 
+  Background, 
+  BackgroundVariant, 
+  MiniMap, 
+  addEdge, 
+  useReactFlow, 
+  useViewport, 
+  useNodesState, 
+  useEdgesState 
+} from '@xyflow/react';
+>>>>>>> 2be431d (feat: json  3지선다)
 import '@xyflow/react/dist/style.css';
 import './Canvas.css';
+
 import ProjectInitModal from './ProjectInitModal';
 import TaskNode from './TaskNode';
 import GateNode from './GateNode';
+<<<<<<< HEAD
 import { makeInitialWbs, readWbs, validateWbs, WBS_STORAGE_KEY, DEFAULT_VIEWPORT } from './wbsData';
 
+=======
+import SidePanel from '../SidePanel';
+import BranchModal from '../BranchModal'; // 💡 3지선다 모달 임포트
+
+import { makeInitialWbs, readWbs, validateWbs, WBS_STORAGE_KEY, DEFAULT_VIEWPORT } from './wbsData';
+
+// API 및 변환기 임포트
+import { generateWbs, fetchBranchOptions } from '../../api/wbsApi'; 
+import { transformWbsToGraph } from '../../utils/parser';
+
+>>>>>>> 2be431d (feat: json  3지선다)
 const nodeTypes = { task: TaskNode, gate: GateNode };
 const nodeOrigin = [0.5, 0.5];
 const snapGrid = [20, 20];
@@ -77,14 +106,16 @@ function tidyPositions(nodes, ids) {
 function CanvasToolbar() {
   const { zoomIn, zoomOut, fitView, getViewport, setViewport } = useReactFlow();
   const { zoom } = useViewport();
-  return <div className="canvas-toolbar" role="group" aria-label="뷰포트 도구">
-    <button type="button" aria-label="축소" onClick={() => zoomOut({ duration: 200 })}>−</button>
-    <span className="canvas-toolbar__zoom">{Math.round(zoom * 100)}%</span>
-    <button type="button" aria-label="확대" onClick={() => zoomIn({ duration: 200 })}>+</button>
-    <span className="canvas-toolbar__divider" />
-    <button type="button" className="canvas-toolbar__text-button" onClick={() => fitView({ padding: 0.2, maxZoom: 1, duration: 300 })}>전체 보기</button>
-    <button type="button" className="canvas-toolbar__text-button" onClick={() => setViewport({ ...getViewport(), zoom: 1 }, { duration: 200 })}>100%</button>
-  </div>;
+  return (
+    <div className="canvas-toolbar" role="group" aria-label="뷰포트 도구">
+      <button type="button" aria-label="축소" onClick={() => zoomOut({ duration: 200 })}>−</button>
+      <span className="canvas-toolbar__zoom">{Math.round(zoom * 100)}%</span>
+      <button type="button" aria-label="확대" onClick={() => zoomIn({ duration: 200 })}>+</button>
+      <span className="canvas-toolbar__divider" />
+      <button type="button" className="canvas-toolbar__text-button" onClick={() => fitView({ padding: 0.2, maxZoom: 1, duration: 300 })}>전체 보기</button>
+      <button type="button" className="canvas-toolbar__text-button" onClick={() => setViewport({ ...getViewport(), zoom: 1 }, { duration: 200 })}>100%</button>
+    </div>
+  );
 }
 
 function NodeEditor({ node, maxWeek, onApply, onClose }) {
@@ -93,28 +124,47 @@ function NodeEditor({ node, maxWeek, onApply, onClose }) {
   const update = (key, value) => setDraft((d) => ({ ...d, [key]: value }));
   const submit = (event) => {
     event.preventDefault();
-    const data = { ...draft, label: draft.label.trim(), stage: draft.stage.trim(), assignee: draft.assignee.trim(), startWeek: Number(draft.startWeek), endWeek: Number(draft.endWeek) };
+    const data = { 
+      ...draft, 
+      label: draft.label.trim(), 
+      stage: draft.stage.trim(), 
+      assignee: draft.assignee.trim(), 
+      startWeek: Number(draft.startWeek), 
+      endWeek: Number(draft.endWeek) 
+    };
     if (!data.label || !data.stage || !data.assignee || !Number.isInteger(data.startWeek) || !Number.isInteger(data.endWeek) || data.startWeek < 1 || data.endWeek < data.startWeek || data.endWeek > maxWeek) {
-      setError(`필수 정보를 입력하고 기간을 1~${maxWeek}주 범위로 지정해 주세요.`); return;
+      setError(`필수 정보를 입력하고 기간을 1~${maxWeek}주 범위로 지정해 주세요.`); 
+      return;
     }
     onApply(node.id, data);
   };
-  return <aside className="node-editor" aria-label="WBS 정보 편집">
-    <div className="node-editor-header"><strong>{node.type === 'gate' ? 'Gate' : '작업'} 정보 수정</strong><button type="button" aria-label="편집 닫기" onClick={onClose}>×</button></div>
-    <small className="node-editor-id">ID: {node.id}</small>
-    <form onSubmit={submit}>
-      <label>작업명<input autoFocus value={draft.label} maxLength={80} required onChange={(e) => update('label', e.target.value)} /></label>
-      <label>단계<input value={draft.stage} maxLength={40} required onChange={(e) => update('stage', e.target.value)} /></label>
-      <label>담당자<input value={draft.assignee} maxLength={60} required onChange={(e) => update('assignee', e.target.value)} /></label>
-      <div className="node-editor-weeks">
-        <label>시작 주차<input type="number" min="1" max={maxWeek} value={draft.startWeek} required onChange={(e) => update('startWeek', e.target.value)} /></label>
-        <label>종료 주차<input type="number" min="1" max={maxWeek} value={draft.endWeek} required onChange={(e) => update('endWeek', e.target.value)} /></label>
+  return (
+    <aside className="node-editor" aria-label="WBS 정보 편집">
+      <div className="node-editor-header">
+        <strong>{node.type === 'gate' ? 'Gate' : '작업'} 정보 수정</strong>
+        <button type="button" aria-label="편집 닫기" onClick={onClose}>×</button>
       </div>
-      <label>상태<select value={draft.status} onChange={(e) => update('status', e.target.value)}><option>대기</option><option>진행</option><option>완료</option></select></label>
-      {error && <p className="node-editor-error" role="alert">{error}</p>}
-      <button className="canvas-add-button" type="submit">정보 적용</button>
-    </form>
-  </aside>;
+      <small className="node-editor-id">ID: {node.id}</small>
+      <form onSubmit={submit}>
+        <label>작업명<input autoFocus value={draft.label} maxLength={80} required onChange={(e) => update('label', e.target.value)} /></label>
+        <label>단계<input value={draft.stage} maxLength={40} required onChange={(e) => update('stage', e.target.value)} /></label>
+        <label>담당자<input value={draft.assignee} maxLength={60} required onChange={(e) => update('assignee', e.target.value)} /></label>
+        <div className="node-editor-weeks">
+          <label>시작 주차<input type="number" min="1" max={maxWeek} value={draft.startWeek} required onChange={(e) => update('startWeek', e.target.value)} /></label>
+          <label>종료 주차<input type="number" min="1" max={maxWeek} value={draft.endWeek} required onChange={(e) => update('endWeek', e.target.value)} /></label>
+        </div>
+        <label>상태
+          <select value={draft.status} onChange={(e) => update('status', e.target.value)}>
+            <option>대기</option>
+            <option>진행</option>
+            <option>완료</option>
+          </select>
+        </label>
+        {error && <p className="node-editor-error" role="alert">{error}</p>}
+        <button className="canvas-add-button" type="submit">정보 적용</button>
+      </form>
+    </aside>
+  );
 }
 
 function CanvasContent({ project }) {
@@ -123,8 +173,33 @@ function CanvasContent({ project }) {
   const [nodes, setNodes, onNodesChange] = useNodesState(startup.kind === 'success' ? startup.data.nodes : sample.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(startup.kind === 'success' ? startup.data.edges : sample.edges);
   const [viewport, setViewport] = useState(startup.kind === 'success' ? startup.data.viewport : DEFAULT_VIEWPORT);
+<<<<<<< HEAD
   const [status, setStatus] = useState(startup.kind === 'success' ? '기존 WBS 저장 데이터를 복원했습니다. 프로젝트별 저장은 아직 지원하지 않습니다.' : startup.kind === 'error' ? '저장 데이터 오류로 예시 WBS를 표시합니다.' : '예시 WBS입니다. 노드를 더블클릭하면 정보를 수정할 수 있습니다.');
   const [editingId, setEditingId] = useState(null);
+=======
+  
+  const [status, setStatus] = useState(
+    initialGraph?.nodes?.length 
+      ? 'Gemini AI로 1~8주차 거시적 WBS 뼈대를 성공적으로 생성했습니다.' 
+      : startup.kind === 'success' 
+      ? '기존 WBS 저장 데이터를 복원했습니다.' 
+      : '예시 WBS입니다. 관문 노드는 3지선다 확장이 가능하며, 일반 노드는 가이드 패널이 열립니다.'
+  );
+
+  // 기존 NodeEditor 제어 상태
+  const [editingId, setEditingId] = useState(null);
+
+  // SidePanel(실무 가이드 패널) 제어 상태
+  const [selectedSideNode, setSelectedSideNode] = useState(null);
+  const [isSidePanelOpen, setIsSidePanelOpen] = useState(false);
+
+  // 💡 3지선다 브랜치 모달 제어 상태
+  const [isBranchModalOpen, setIsBranchModalOpen] = useState(false);
+  const [selectedGateNode, setSelectedGateNode] = useState(null);
+  const [branchData, setBranchData] = useState(null);
+  const [decisionHistory, setDecisionHistory] = useState([]);
+
+>>>>>>> 2be431d (feat: json  3지선다)
   const canvasRef = useRef(null);
   const deletingRef = useRef(false);
   const layoutUndoRef = useRef(null);
@@ -187,18 +262,142 @@ function CanvasContent({ project }) {
     setStatus('정돈 직전 위치로 되돌렸습니다.');
   };
   const editingNode = nodes.find((n) => n.id === editingId);
+<<<<<<< HEAD
   const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data.endWeek));
+=======
+  const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data.endWeek || 1));
+
+  // 💡 1. 캔버스 노드 단일 클릭 이벤트: 관문 노드는 3지선다 모달 호출, 일반 노드는 사이드패널 오픈
+  const handleNodeClick = useCallback(async (event, node) => {
+    // A. 관문 노드(Gate)인 경우: 백엔드 3지선다 옵션 API 호출 후 모달 오픈
+    if (node.type === 'gate' || node.data?.isMilestone) {
+      setSelectedGateNode(node);
+      setStatus(`[${node.data?.label}] 관문 노드의 3지선다 대안을 AI로 탐색 중입니다...`);
+      try {
+        const data = await fetchBranchOptions({
+          idea: project?.idea || '프로젝트',
+          parentStepId: node.id,
+          parentTitle: node.data?.label || '핵심 관문',
+          currentWeek: node.data?.startWeek || 1,
+          teamSize: project?.teamSize || 4,
+          selectedHistory: decisionHistory,
+        });
+        setBranchData(data);
+        setIsBranchModalOpen(true);
+        setStatus('3지선다 대안을 확인하고 원하는 구현 방식을 선택해 주세요.');
+      } catch (err) {
+        console.error('3지선다 조회 실패:', err);
+        // Fallback: 기본 템플릿 모달 띄우기
+        setBranchData({
+          stage_name: node.data?.label,
+          options: [
+            { option_id: 'A', title: '표준 RDBMS 정규화 모델링', description: '트랜잭션과 데이터 정합성을 철저히 보장하는 전통적 설계', pros: '데이터 무결성 극대화', cons: '초기 설계 공수 증가' },
+            { option_id: 'B', title: 'Prisma ORM 기반 고속 개발', description: '자동 마이그레이션과 TypeScript 타입 안정성을 갖춘 빠른 구축', pros: '높은 생산성과 개발 속도', cons: '복잡한 쿼리 튜닝 한계' },
+            { option_id: 'C', title: 'Supabase BaaS 클라우드 스키마', description: '별도 DB 서버 구축 없이 GUI와 실시간 API를 즉시 활용', pros: '인프라 관리 제로화', cons: '클라우드 플랫폼 종속성' }
+          ]
+        });
+        setIsBranchModalOpen(true);
+      }
+      return;
+    }
+
+    // B. 일반 노드인 경우: 우측 실무 가이드 사이드패널 열기
+    setSelectedSideNode(node);
+    setIsSidePanelOpen(true);
+  }, [project, decisionHistory]);
+
+  // 💡 2. 3지선다 옵션 채택(Accept) 시 신규 하위 노드와 엣지를 동적으로 확장하는 상태 전이 핸들러
+  const handleSelectOption = useCallback((chosenOption) => {
+    if (!selectedGateNode) return;
+
+    const parentPos = selectedGateNode.position || { x: 100, y: 100 };
+    const newNodeId = `branch-${Date.now()}`;
+    const nextWeek = (selectedGateNode.data?.startWeek || 1) + 1;
+
+    // 부모 관문 노드 우측(+260px), 약간 아래(+40px)에 새 작업 노드 배치
+    const newNode = {
+      id: newNodeId,
+      type: 'task',
+      position: {
+        x: parentPos.x + 260,
+        y: parentPos.y + 40,
+      },
+      data: {
+        id: newNodeId,
+        label: chosenOption.title,
+        description: chosenOption.description,
+        tools: chosenOption.tools || [chosenOption.title.split(' ')[0]],
+        checklist: [`${chosenOption.title} 환경 설정 및 스키마 검증`],
+        startWeek: nextWeek,
+        endWeek: nextWeek,
+        stage: selectedGateNode.data?.stage || '개발',
+        assignee: '담당자 미정',
+        status: '대기',
+        isMilestone: false,
+      },
+    };
+
+    // 부모 관문 노드와 새 작업 노드를 연결하는 Smoothstep 엣지 생성
+    const newEdge = {
+      id: `e-${selectedGateNode.id}-${newNodeId}`,
+      source: selectedGateNode.id,
+      target: newNodeId,
+      type: 'smoothstep',
+      animated: true,
+      style: { stroke: '#4f46e5', strokeWidth: 2 },
+    };
+
+    // 캔버스 상태 갱신
+    setNodes((prev) => [...prev, newNode]);
+    setEdges((prev) => [...prev, newEdge]);
+    setDecisionHistory((prev) => [...prev, chosenOption.title]);
+
+    setIsBranchModalOpen(false);
+    setSelectedGateNode(null);
+    setStatus(`[${chosenOption.title}] 방식을 채택하여 하위 작업이 캔버스에 확장되었습니다.`);
+  }, [selectedGateNode, setNodes, setEdges]);
+
+  // 노드 더블클릭 이벤트: 기존 NodeEditor 열기
+  const handleNodeDoubleClick = useCallback((_, node) => {
+    setEditingId(node.id);
+  }, []);
+>>>>>>> 2be431d (feat: json  3지선다)
 
   const addNode = useCallback((type) => {
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const position = screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, { snapToGrid: false });
     const id = `wbs-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+<<<<<<< HEAD
     const node = { id, type, position, selected: true, data: { label: type === 'gate' ? '새 검토 지점' : '새 작업', stage: '미정', assignee: '미정', startWeek: 1, endWeek: 1, status: '대기' } };
     setNodes((list) => {
       const added = placeNewNode(node, list);
       return [...list.map((n) => ({ ...n, selected: false })), added];
     });
+=======
+    
+    const node = { 
+      id, 
+      type, 
+      position, 
+      selected: true, 
+      data: { 
+        id,
+        label: type === 'gate' ? '새 검토 지점' : '새 작업', 
+        stage: '미정', 
+        assignee: '미정', 
+        startWeek: 1, 
+        endWeek: 1, 
+        status: '대기',
+        isMilestone: type === 'gate',
+        description: '사용자가 직접 추가한 작업입니다.',
+        tools: [],
+        checklist: []
+      } 
+    };
+
+    setNodes((list) => [...list.map((n) => ({ ...n, selected: false })), node]);
+>>>>>>> 2be431d (feat: json  3지선다)
     setEdges((list) => list.map((e) => ({ ...e, selected: false })));
     setEditingId(null);
     setStatus('새 노드를 빈자리에 추가했습니다. 정돈할 노드를 선택하고 선택 노드 정렬을 누르세요.');
@@ -253,15 +452,44 @@ function CanvasContent({ project }) {
     finally { deletingRef.current = false; }
   };
 
-  const save = () => {
+  // 💡 3. 백엔드 경량 로컬 JSON 파일로 WBS 저장 (/api/storage/save)
+  const save = async () => {
     try {
+<<<<<<< HEAD
       const payload = { version: 2, nodes: getNodes(), edges: getEdges().map(edge => ({ ...edge, type: 'smoothstep' })), viewport: getViewport() };
+=======
+      const payload = {
+        version: 2,
+        nodes: getNodes(),
+        edges: getEdges(),
+        viewport: getViewport(),
+      };
+      
+      // 로컬 스토리지 캐싱 유지
+>>>>>>> 2be431d (feat: json  3지선다)
       const clean = validateWbs(payload);
       localStorage.setItem(WBS_STORAGE_KEY, JSON.stringify({ version: 2, ...clean }));
-      setStatus('노드 종류·WBS 정보·연결선·뷰포트를 저장했습니다.');
-    } catch { setStatus('저장하지 못했습니다. 데이터 또는 브라우저 저장 공간을 확인해 주세요.'); }
+
+      // 백엔드 StorageService로 영구 보존
+      const targetProjectId = project?.id || 'my_wbs_project';
+      const response = await fetch('http://localhost:8000/api/storage/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project_id: targetProjectId,
+          wbs_data: payload,
+        }),
+      });
+
+      if (!response.ok) throw new Error('백엔드 저장소 파일 쓰기 실패');
+      setStatus(`백엔드 파일(data/projects/${targetProjectId}.json)에 안전하게 저장했습니다.`);
+    } catch (err) {
+      console.warn('백엔드 저장 실패, 로컬스토리지 보존으로 전환:', err);
+      setStatus('브라우저에 저장했습니다. (백엔드 서버 구동 여부를 확인해 주세요)');
+    }
   };
 
+<<<<<<< HEAD
   const load = () => {
     const result = readWbs();
     if (result.kind !== 'success') { setStatus(result.kind === 'missing' ? '저장된 WBS가 없습니다.' : '저장 데이터 오류입니다. 현재 화면을 유지합니다.'); return; }
@@ -300,6 +528,131 @@ function CanvasContent({ project }) {
     <CanvasToolbar />
     {editingNode && <NodeEditor key={editingNode.id} node={editingNode} maxWeek={maxWeek} onClose={() => setEditingId(null)} onApply={(id, data) => { setNodes((list) => list.map((n) => n.id === id ? { ...n, data } : n)); setEditingId(null); setStatus('WBS 정보를 적용했습니다. 저장 버튼을 눌러 보관해 주세요.'); }} />}
   </main>;
+=======
+  // 💡 4. 백엔드 경량 로컬 JSON 파일에서 WBS 복원 (/api/storage/project/{id})
+  const load = async () => {
+    try {
+      const targetProjectId = project?.id || 'my_wbs_project';
+      const response = await fetch(`http://localhost:8000/api/storage/project/${targetProjectId}`);
+      
+      if (response.ok) {
+        const loadedData = await response.json();
+        if (loadedData.nodes && Array.isArray(loadedData.nodes)) {
+          setNodes(loadedData.nodes);
+          setEdges(loadedData.edges || []);
+          if (loadedData.viewport) setViewport(loadedData.viewport);
+          setEditingId(null);
+          setIsSidePanelOpen(false);
+          setStatus(`백엔드 파일(${targetProjectId}.json)에서 WBS를 성공적으로 복원했습니다.`);
+          return;
+        }
+      }
+      
+      // 백엔드 파일이 없거나 404인 경우 로컬스토리지 복원 시도
+      const result = readWbs();
+      if (result.kind !== 'success') {
+        setStatus(result.kind === 'missing' ? '저장된 WBS가 없습니다.' : '저장 데이터 오류입니다.');
+        return;
+      }
+      setNodes(result.data.nodes);
+      setEdges(result.data.edges);
+      setViewport(result.data.viewport);
+      setEditingId(null);
+      setIsSidePanelOpen(false);
+      setStatus('브라우저 캐시에서 WBS를 복원했습니다.');
+    } catch (err) {
+      console.error('불러오기 에러:', err);
+      setStatus('불러오기에 실패했습니다: ' + err.message);
+    }
+  };
+
+  return (
+    <main ref={canvasRef} className="canvas-shell" aria-label="WBS 편집 캔버스">
+      <ReactFlow 
+        nodes={nodes} 
+        edges={edges} 
+        nodeTypes={nodeTypes} 
+        nodeOrigin={nodeOrigin} 
+        viewport={viewport} 
+        onViewportChange={setViewport} 
+        onNodesChange={onNodesChange} 
+        onEdgesChange={onEdgesChange} 
+        onConnect={connect} 
+        isValidConnection={(c) => Boolean(c.source && c.target && c.source !== c.target)} 
+        onNodeClick={handleNodeClick}
+        onNodeDoubleClick={handleNodeDoubleClick}
+        fitView={true} 
+        fitViewOptions={{ padding: 0.2, maxZoom: 1 }} 
+        minZoom={0.1} 
+        maxZoom={3} 
+        defaultEdgeOptions={{ type: 'smoothstep' }} 
+        deleteKeyCode={['Backspace', 'Delete']} 
+        multiSelectionKeyCode="Shift" 
+        snapToGrid 
+        snapGrid={snapGrid} 
+        panOnDrag 
+        zoomOnScroll 
+        zoomOnPinch 
+        zoomOnDoubleClick={false}
+      >
+        <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#cbd5e1" />
+        <MiniMap position="bottom-right" pannable zoomable nodeColor={(n) => n.type === 'gate' ? '#f59e0b' : '#60a5fa'} />
+      </ReactFlow>
+
+      <div className="canvas-heading">
+        <strong>WBS Canvas · {project.durationWeeks}주</strong>
+        <span title={project.idea}>{project.idea}</span>
+        <small title={project.team}>팀: {project.team || 'TripleS'}</small>
+      </div>
+      
+      <div className="canvas-actions" role="group" aria-label="WBS 편집 도구">
+        <button type="button" className="canvas-add-button" onClick={() => addNode('task')}>+ 작업</button>
+        <button type="button" className="canvas-action-button canvas-action-button--gate" onClick={() => addNode('gate')}>+ Gate</button>
+        <button type="button" className="canvas-action-button canvas-action-button--danger" onClick={removeSelected}>선택 삭제</button>
+        <button type="button" className="canvas-action-button" onClick={save}>저장</button>
+        <button type="button" className="canvas-action-button" onClick={load}>불러오기</button>
+      </div>
+
+      <div className="canvas-status" role="status" aria-live="polite">{status}</div>
+      <div className="canvas-help">관문 클릭: 3지선다 확장 · 일반 클릭: 가이드 패널 · 더블클릭: 정보 수정 · Delete: 삭제</div>
+      
+      <CanvasToolbar />
+
+      {/* 1. 노드 더블클릭 시 열리는 NodeEditor */}
+      {editingNode && (
+        <NodeEditor 
+          key={editingNode.id} 
+          node={editingNode} 
+          maxWeek={maxWeek} 
+          onClose={() => setEditingId(null)} 
+          onApply={(id, data) => { 
+            setNodes((list) => list.map((n) => n.id === id ? { ...n, data } : n)); 
+            if (selectedSideNode?.id === id) {
+              setSelectedSideNode(prev => ({ ...prev, data }));
+            }
+            setEditingId(null); 
+            setStatus('WBS 정보를 적용했습니다. 저장 버튼을 눌러 보관해 주세요.'); 
+          }} 
+        />
+      )}
+
+      {/* 2. 일반 노드 클릭 시 열리는 실무 가이드 SidePanel */}
+      <SidePanel
+        node={selectedSideNode}
+        isOpen={isSidePanelOpen}
+        onClose={() => setIsSidePanelOpen(false)}
+      />
+
+      {/* 3. 관문 노드 클릭 시 열리는 3지선다 BranchModal */}
+      <BranchModal
+        isOpen={isBranchModalOpen}
+        onClose={() => setIsBranchModalOpen(false)}
+        branchData={branchData}
+        onAccept={handleSelectOption}
+      />
+    </main>
+  );
+>>>>>>> 2be431d (feat: json  3지선다)
 }
 
 export default function Canvas() {

@@ -57,3 +57,53 @@ export async function fetchBranchOptions({
 
   return await response.json();
 }
+
+/**
+ * 3. WBS 프로젝트 로컬 파일 저장소에 저장 (StorageService 연동)
+ */
+export async function saveProjectWbs(projectId, wbsData) {
+  const response = await fetch(`${API_BASE_URL}/api/storage/save`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      project_id: projectId,
+      wbs_data: wbsData,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '프로젝트 저장에 실패했습니다.');
+  }
+
+  return await response.json();
+}
+
+/**
+ * 4. WBS 프로젝트 로컬 파일 저장소에서 불러오기
+ */
+export async function loadProjectWbs(projectId) {
+  const response = await fetch(`${API_BASE_URL}/api/storage/project/${projectId}`);
+
+  if (response.status === 404) {
+    return null; // 저장된 데이터 없음
+  }
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '프로젝트 불러오기에 실패했습니다.');
+  }
+
+  return await response.json();
+}
+
+/**
+ * 5. 실무 가이드 템플릿 로드 (SidePanel 연동)
+ */
+export async function loadGuideTemplate(topic) {
+  const response = await fetch(`${API_BASE_URL}/api/storage/guide/${topic}`);
+  if (!response.ok) return null;
+  return await response.json();
+}

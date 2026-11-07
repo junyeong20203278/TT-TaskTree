@@ -43,11 +43,11 @@ class GenerateRequest(BaseModel):
     duration_weeks: int = Field(default=8, description="개발 기간(주)")
 
 class BranchOptionRequest(BaseModel):
-    idea: str = Field(..., description="사용자 프로젝트 주제")
-    parent_step_id: str = Field(..., description="기준 관문 노드 ID")
-    parent_title: str = Field(..., description="기준 관문 노드 제목")
-    current_week: int = Field(default=1, description="현재 주차")
-    team_size: int = Field(default=4, description="팀원 수")
+    idea: str = Field(default="스마트 캠핑카 대여 시스템", description="사용자 프로젝트 주제")
+    parent_step_id: str = Field(default="node-root", description="기준 관문 노드 ID")
+    parent_title: str = Field(default="프로젝트 기획", description="기준 관문 노드 제목")
+    current_week: Optional[int] = Field(default=1, description="현재 주차")
+    team_size: Optional[int] = Field(default=4, description="팀원 수")
     selected_history: Optional[List[str]] = Field(default_factory=list, description="이전 선택 이력")
 
 # --- 2. 💡 저장소 전용 요청 모델 ---
@@ -81,7 +81,7 @@ async def generate_hybrid_wbs(req: GenerateRequest):
 
 
 # ==========================================
-# 2단계: 필수 관문 3지선다 브랜치 생성 API
+# 2단계: 필수 관문 3지선다 브랜치 생성 API (윤수호 & 서준영 E2E 연동)
 # ==========================================
 @app.post("/api/branch/options", response_model=BranchResponse)
 async def get_branch_options(req: BranchOptionRequest):
@@ -93,8 +93,8 @@ async def get_branch_options(req: BranchOptionRequest):
             idea=req.idea.strip(),
             parent_title=req.parent_title,
             parent_step_id=req.parent_step_id,
-            current_week=req.current_week,
-            team_size=req.team_size,
+            current_week=req.current_week or 1,
+            team_size=req.team_size or 4,
             selected_history=req.selected_history or [],
         )
     except Exception as e:
@@ -103,7 +103,7 @@ async def get_branch_options(req: BranchOptionRequest):
 
 
 # ==========================================
-# 3단계: 💡 로컬 JSON 파일 저장소 입출력 API (윤수호 구현 파트)
+# 3단계: 로컬 JSON 파일 저장소 입출력 API (윤수호 구현 파트)
 # ==========================================
 @app.post("/api/storage/save")
 async def save_project(req: ProjectSaveRequest):
@@ -122,7 +122,7 @@ async def save_project(req: ProjectSaveRequest):
 
 @app.get("/api/storage/project/{project_id}")
 async def load_project(project_id: str):
-    """로컬 JSON 파일에서 특정 프로젝트 WBS 로드[cite: 1]"""
+    """로컬 JSON 파일에서 특정 프로젝트 WBS 로드"""
     data = StorageService.get_project(project_id)
     if not data:
         raise HTTPException(status_code=404, detail="해당 프로젝트를 찾을 수 없습니다.")
@@ -130,17 +130,33 @@ async def load_project(project_id: str):
 
 @app.get("/api/storage/projects")
 async def list_all_projects():
-    """저장된 모든 프로젝트 ID 목록 조회[cite: 1]"""
+    """저장된 모든 프로젝트 ID 목록 조회"""
     try:
         projects = StorageService.list_projects()
         return {"projects": projects}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"목록 조회 실패: {str(e)}")
 
+@app.delete("/api/storage/project/{project_id}")
+async def delete_project(project_id: str):
+    """지정한 프로젝트 JSON 파일을 로컬에서 삭제"""
+    try:
+        success = StorageService.delete_project(project_id)
+        if not success:
+            raise HTTPException(status_code=404, detail="삭제할 프로젝트 파일을 찾을 수 없습니다.")
+        return {
+            "status": "success",
+            "message": f"'{project_id}' 프로젝트 파일이 정상적으로 삭제되었습니다."
+        }
+    except Exception as e:
+        if isinstance(e, HTTPException):
+            raise e
+        raise HTTPException(status_code=500, detail=f"파일 삭제 실패: {str(e)}")
+
 @app.get("/api/storage/guide/{topic}")
 async def load_guide(topic: str):
-    """사이드패널용 실무 가이드 템플릿(data/guides/{topic}.json) 로드[cite: 1]"""
-    guide = StorageService.get_guide(topic)[cite: 1]
+    """사이드패널용 실무 가이드 템플릿(data/guides/{topic}.json) 로드"""
+    guide = StorageService.get_guide(topic)
     if not guide:
         raise HTTPException(status_code=404, detail="해당 가이드 템플릿이 없습니다.")
     return guide
