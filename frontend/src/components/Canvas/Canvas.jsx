@@ -173,10 +173,6 @@ function CanvasContent({ project }) {
   const [nodes, setNodes, onNodesChange] = useNodesState(startup.kind === 'success' ? startup.data.nodes : sample.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(startup.kind === 'success' ? startup.data.edges : sample.edges);
   const [viewport, setViewport] = useState(startup.kind === 'success' ? startup.data.viewport : DEFAULT_VIEWPORT);
-<<<<<<< HEAD
-  const [status, setStatus] = useState(startup.kind === 'success' ? '기존 WBS 저장 데이터를 복원했습니다. 프로젝트별 저장은 아직 지원하지 않습니다.' : startup.kind === 'error' ? '저장 데이터 오류로 예시 WBS를 표시합니다.' : '예시 WBS입니다. 노드를 더블클릭하면 정보를 수정할 수 있습니다.');
-  const [editingId, setEditingId] = useState(null);
-=======
   
   const [status, setStatus] = useState(
     initialGraph?.nodes?.length 
@@ -199,7 +195,6 @@ function CanvasContent({ project }) {
   const [branchData, setBranchData] = useState(null);
   const [decisionHistory, setDecisionHistory] = useState([]);
 
->>>>>>> 2be431d (feat: json  3지선다)
   const canvasRef = useRef(null);
   const deletingRef = useRef(false);
   const layoutUndoRef = useRef(null);
