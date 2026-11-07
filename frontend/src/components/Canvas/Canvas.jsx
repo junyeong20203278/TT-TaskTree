@@ -1,7 +1,3 @@
-<<<<<<< HEAD
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ReactFlow, ReactFlowProvider, Background, BackgroundVariant, MiniMap, addEdge, reconnectEdge, useReactFlow, useViewport, useNodesState, useEdgesState } from '@xyflow/react';
-=======
 import { useCallback, useRef, useState } from 'react';
 import { 
   ReactFlow, 
@@ -15,17 +11,12 @@ import {
   useNodesState, 
   useEdgesState 
 } from '@xyflow/react';
->>>>>>> 2be431d (feat: json  3지선다)
 import '@xyflow/react/dist/style.css';
 import './Canvas.css';
 
 import ProjectInitModal from './ProjectInitModal';
 import TaskNode from './TaskNode';
 import GateNode from './GateNode';
-<<<<<<< HEAD
-import { makeInitialWbs, readWbs, validateWbs, WBS_STORAGE_KEY, DEFAULT_VIEWPORT } from './wbsData';
-
-=======
 import SidePanel from '../SidePanel';
 import BranchModal from '../BranchModal'; // 💡 3지선다 모달 임포트
 
@@ -35,7 +26,6 @@ import { makeInitialWbs, readWbs, validateWbs, WBS_STORAGE_KEY, DEFAULT_VIEWPORT
 import { generateWbs, fetchBranchOptions } from '../../api/wbsApi'; 
 import { transformWbsToGraph } from '../../utils/parser';
 
->>>>>>> 2be431d (feat: json  3지선다)
 const nodeTypes = { task: TaskNode, gate: GateNode };
 const nodeOrigin = [0.5, 0.5];
 const snapGrid = [20, 20];
@@ -257,9 +247,6 @@ function CanvasContent({ project }) {
     setStatus('정돈 직전 위치로 되돌렸습니다.');
   };
   const editingNode = nodes.find((n) => n.id === editingId);
-<<<<<<< HEAD
-  const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data.endWeek));
-=======
   const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data.endWeek || 1));
 
   // 💡 1. 캔버스 노드 단일 클릭 이벤트: 관문 노드는 3지선다 모달 호출, 일반 노드는 사이드패널 오픈
@@ -356,20 +343,12 @@ function CanvasContent({ project }) {
   const handleNodeDoubleClick = useCallback((_, node) => {
     setEditingId(node.id);
   }, []);
->>>>>>> 2be431d (feat: json  3지선다)
 
   const addNode = useCallback((type) => {
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const position = screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, { snapToGrid: false });
     const id = `wbs-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-<<<<<<< HEAD
-    const node = { id, type, position, selected: true, data: { label: type === 'gate' ? '새 검토 지점' : '새 작업', stage: '미정', assignee: '미정', startWeek: 1, endWeek: 1, status: '대기' } };
-    setNodes((list) => {
-      const added = placeNewNode(node, list);
-      return [...list.map((n) => ({ ...n, selected: false })), added];
-    });
-=======
     
     const node = { 
       id, 
@@ -392,7 +371,6 @@ function CanvasContent({ project }) {
     };
 
     setNodes((list) => [...list.map((n) => ({ ...n, selected: false })), node]);
->>>>>>> 2be431d (feat: json  3지선다)
     setEdges((list) => list.map((e) => ({ ...e, selected: false })));
     setEditingId(null);
     setStatus('새 노드를 빈자리에 추가했습니다. 정돈할 노드를 선택하고 선택 노드 정렬을 누르세요.');
@@ -450,9 +428,6 @@ function CanvasContent({ project }) {
   // 💡 3. 백엔드 경량 로컬 JSON 파일로 WBS 저장 (/api/storage/save)
   const save = async () => {
     try {
-<<<<<<< HEAD
-      const payload = { version: 2, nodes: getNodes(), edges: getEdges().map(edge => ({ ...edge, type: 'smoothstep' })), viewport: getViewport() };
-=======
       const payload = {
         version: 2,
         nodes: getNodes(),
@@ -461,7 +436,6 @@ function CanvasContent({ project }) {
       };
       
       // 로컬 스토리지 캐싱 유지
->>>>>>> 2be431d (feat: json  3지선다)
       const clean = validateWbs(payload);
       localStorage.setItem(WBS_STORAGE_KEY, JSON.stringify({ version: 2, ...clean }));
 
@@ -484,46 +458,6 @@ function CanvasContent({ project }) {
     }
   };
 
-<<<<<<< HEAD
-  const load = () => {
-    const result = readWbs();
-    if (result.kind !== 'success') { setStatus(result.kind === 'missing' ? '저장된 WBS가 없습니다.' : '저장 데이터 오류입니다. 현재 화면을 유지합니다.'); return; }
-    setNodes(result.data.nodes); setEdges(result.data.edges); setViewport(result.data.viewport); setEditingId(null);
-    setStatus('저장된 WBS를 복원했습니다.');
-  };
-
-  return <main ref={canvasRef} className="canvas-shell" aria-label="WBS 편집 캔버스">
-    <style>{`
-      .canvas-shell .react-flow__edge.selected .react-flow__edge-path {
-        stroke: #2563eb !important;
-        stroke-width: 4 !important;
-      }
-      .canvas-shell .react-flow__edge-interaction { cursor: pointer; }
-    `}</style>
-    <ReactFlow nodes={nodes} edges={edges.map(edge => ({ ...edge, type: 'smoothstep', pathOptions: { offset: 24, borderRadius: 10, stepPosition: 0.5 } }))} onEdgeClick={(_, edge) => { const source = nodes.find(n => n.id === edge.source); const target = nodes.find(n => n.id === edge.target); setStatus(`연결: ${source?.data.label || edge.source} [${edge.source.slice(-6)}] → ${target?.data.label || edge.target} [${edge.target.slice(-6)}]. 이 두 노드만 연결되어 있습니다.`); }} nodeTypes={nodeTypes} nodeOrigin={nodeOrigin} viewport={viewport} onViewportChange={setViewport} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={connect} onReconnect={reconnect} edgesReconnectable reconnectRadius={24} isValidConnection={(c) => Boolean(c.source && c.target && c.source !== c.target)} onNodeDoubleClick={(_, node) => setEditingId(node.id)} fitView={startup.kind !== 'success'} fitViewOptions={{ padding: 0.2, maxZoom: 1 }} minZoom={0.1} maxZoom={3} defaultEdgeOptions={{ type: 'smoothstep', pathOptions: { offset: 24, borderRadius: 10, stepPosition: 0.5 }, interactionWidth: 28, style: { stroke: '#64748b', strokeWidth: 2 }, reconnectable: true }} deleteKeyCode={['Backspace', 'Delete']} multiSelectionKeyCode="Shift" snapToGrid snapGrid={snapGrid} panOnDrag zoomOnScroll zoomOnPinch zoomOnDoubleClick={false}>
-      <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#cbd5e1" />
-      <MiniMap position="bottom-right" pannable zoomable nodeColor={(n) => n.type === 'gate' ? '#f59e0b' : '#60a5fa'} />
-    </ReactFlow>
-    <div className="canvas-heading"><strong>WBS Canvas · {project.durationWeeks}주</strong><span title={project.idea}>{project.idea}</span><small title={project.team}>팀: {project.team}</small></div>
-    <div className="canvas-actions" role="group" aria-label="WBS 편집 도구">
-      <button type="button" className="canvas-add-button" onClick={() => addNode('task')}>+ 작업</button>
-      <button type="button" className="canvas-action-button canvas-action-button--gate" onClick={() => addNode('gate')}>+ Gate</button>
-      <button type="button" className="canvas-action-button canvas-action-button--danger" onClick={removeSelected}>선택 삭제</button>
-      <button type="button" className="canvas-action-button canvas-action-button--danger" onClick={removeSelectedEdges}>연결선만 삭제</button>
-      <button type="button" className="canvas-action-button" onMouseDown={event => event.preventDefault()} onClick={arrange}>선택 위치 정돈</button>
-      <button type="button" className="canvas-action-button" onClick={arrangeAll}>전체 위치 정돈</button>
-      <button type="button" className="canvas-action-button" onClick={undoLayout}>배치 되돌리기</button>
-      <button type="button" className="canvas-action-button" onClick={exportLayoutData}>배치 데이터 내보내기</button>
-
-      <button type="button" className="canvas-action-button" onClick={save}>저장</button>
-      <button type="button" className="canvas-action-button" onClick={load}>불러오기</button>
-    </div>
-    <div className="canvas-status" role="status" aria-live="polite">{status}</div>
-    <div className="canvas-help">오른쪽 점 → 왼쪽 점: 연결 · 선 클릭: 선택 · 선택한 선 끝점 드래그: 연결 변경 · 연결선만 삭제: 노드 유지 · Shift+클릭: 다중 선택</div>
-    <CanvasToolbar />
-    {editingNode && <NodeEditor key={editingNode.id} node={editingNode} maxWeek={maxWeek} onClose={() => setEditingId(null)} onApply={(id, data) => { setNodes((list) => list.map((n) => n.id === id ? { ...n, data } : n)); setEditingId(null); setStatus('WBS 정보를 적용했습니다. 저장 버튼을 눌러 보관해 주세요.'); }} />}
-  </main>;
-=======
   // 💡 4. 백엔드 경량 로컬 JSON 파일에서 WBS 복원 (/api/storage/project/{id})
   const load = async () => {
     try {
@@ -647,7 +581,6 @@ function CanvasContent({ project }) {
       />
     </main>
   );
->>>>>>> 2be431d (feat: json  3지선다)
 }
 
 export default function Canvas() {
