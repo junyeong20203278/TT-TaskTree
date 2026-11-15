@@ -19,8 +19,9 @@ from ai.schemas import (
     GitHubExportResponse,
 )
 
-# 💡 윤수호 역할: 경량 로컬 JSON 저장소 서비스 모듈 임포트
+# 💡 윤수호 역할: 경량 로컬 JSON 저장소 서비스 및 WBS 검증 엔진 모듈 임포트
 from app.business.services.storage_service import StorageService
+from app.core.validator import validate_wbs_graph
 
 app = FastAPI(
     title="POCO Workflow Engine",
@@ -54,6 +55,11 @@ class BranchOptionRequest(BaseModel):
 class ProjectSaveRequest(BaseModel):
     project_id: str = Field(..., description="프로젝트 고유 식별자 ID")
     wbs_data: Dict[str, Any] = Field(..., description="저장할 WBS 그래프/노드 데이터")
+
+# --- 3. 💡 WBS 검증 전용 요청 모델 ---
+class WbsValidateRequest(BaseModel):
+    nodes: List[Dict[str, Any]] = Field(..., description="검증할 WBS 노드 목록")
+    edges: List[Dict[str, Any]] = Field(..., description="검증할 WBS 연결선 목록")
 
 
 @app.get("/")
@@ -160,6 +166,19 @@ async def load_guide(topic: str):
     if not guide:
         raise HTTPException(status_code=404, detail="해당 가이드 템플릿이 없습니다.")
     return guide
+
+
+# ==========================================
+# 4단계: WBS 작업 순서 역전 및 순환 루프 검증 API
+# ==========================================
+@app.post("/api/wbs/validate")
+def validate_wbs_endpoint(req: WbsValidateRequest):
+    """선후 관계 주차 역전 및 연결선 순환 루프 오류 감지"""
+    try:
+        return validate_wbs_graph(req.nodes, req.edges)
+    except Exception as e:
+        print(f"[Validate API Error]: {e}")
+        raise HTTPException(status_code=500, detail=f"WBS 검증 실패: {str(e)}")
 
 
 # ==========================================

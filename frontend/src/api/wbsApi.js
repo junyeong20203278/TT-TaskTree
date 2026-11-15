@@ -107,3 +107,49 @@ export async function loadGuideTemplate(topic) {
   if (!response.ok) return null;
   return await response.json();
 }
+
+// frontend/src/api/wbsApi.js 에 추가
+
+
+/**
+ * 백엔드 WBS 작업순서·순환루프 검증 API 호출
+ */
+export async function validateWbsGraphApi(nodes, edges) {
+  const response = await fetch(`${API_BASE_URL}/api/wbs/validate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ nodes, edges }),
+  });
+
+  if (!response.ok) {
+    throw new Error("WBS 검증 API 호출 실패");
+  }
+  return await response.json(); // { is_valid, error_node_ids, error_details }
+}
+
+/**
+ * 검증 결과를 바탕으로 노드 데이터에 오류 플래그 주입
+ */
+export function injectErrorFlagsToNodes(nodes, validationResult) {
+  const errorMap = new Map(
+    (validationResult.error_details || []).map((err) => [err.node_id, err])
+  );
+
+  return nodes.map((node) => {
+    const errorInfo = errorMap.get(node.id);
+    const hasError = Boolean(errorInfo);
+
+    return {
+      ...node,
+      data: {
+        ...node.data,
+        hasError,
+        errorType: hasError ? errorInfo.error_type : null,
+        errorMessage: hasError ? errorInfo.message : null,
+      },
+      style: hasError
+        ? { ...node.style, border: "2px solid #EF4444", backgroundColor: "#FEF2F2" }
+        : { ...node.style, border: "1px solid #CBD5E1", backgroundColor: "#FFFFFF" },
+    };
+  });
+}

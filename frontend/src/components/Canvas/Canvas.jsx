@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { 
   ReactFlow, 
   ReactFlowProvider, 
@@ -6,6 +6,7 @@ import {
   BackgroundVariant, 
   MiniMap, 
   addEdge, 
+  reconnectEdge,
   useReactFlow, 
   useViewport, 
   useNodesState, 
@@ -18,12 +19,10 @@ import ProjectInitModal from './ProjectInitModal';
 import TaskNode from './TaskNode';
 import GateNode from './GateNode';
 import SidePanel from '../SidePanel';
-import BranchModal from '../BranchModal'; // 💡 3지선다 모달 임포트
+import BranchModal from '../BranchModal';
 
 import { makeInitialWbs, readWbs, validateWbs, WBS_STORAGE_KEY, DEFAULT_VIEWPORT } from './wbsData';
-
-// API 및 변환기 임포트
-import { generateWbs, fetchBranchOptions } from '../../api/wbsApi'; 
+import { generateWbs, fetchBranchOptions, validateWbsGraphApi, injectErrorFlagsToNodes } from '../../api/wbsApi'; 
 import { transformWbsToGraph } from '../../utils/parser';
 
 const nodeTypes = { task: TaskNode, gate: GateNode };
@@ -38,13 +37,11 @@ function nodeSize(node) {
   };
 }
 
-// Positions are centers because nodeOrigin is [0.5, 0.5].
 function placeNewNode(node, existing) {
   const size = nodeSize(node);
   const gap = 60;
   const x = node.position.x;
   let y = node.position.y;
-  // Only the NEW node moves. Move below any conflicting occupied interval.
   const obstacles = existing.map(other => {
     const otherSize = nodeSize(other);
     return { x: other.position.x, y: other.position.y, ...otherSize };
@@ -57,8 +54,6 @@ function placeNewNode(node, existing) {
   return { ...node, position: { x, y } };
 }
 
-// Layout only eligible NEW nodes. Existing nodes are never repositioned.
-// Preserve the user's spatial structure. No edge-based re-ranking.
 function tidyPositions(nodes, ids) {
   const chosen = nodes.filter(n => ids.has(n.id));
   if (chosen.length < 2) return nodes;
@@ -67,7 +62,6 @@ function tidyPositions(nodes, ids) {
     const groups = [];
     for (const node of ordered) {
       let group = groups[groups.length - 1];
-      // Small visual offsets only; a bounded group prevents chain-merging rows.
       if (!group || node.position[axis] - group.first > 45) {
         group = { first: node.position[axis], items: [] };
         groups.push(group);
@@ -81,7 +75,6 @@ function tidyPositions(nodes, ids) {
       const mid = Math.floor(values.length / 2);
       const originalCenter = values.length % 2 ? values[mid] : (values[mid-1] + values[mid]) / 2;
       const extent = Math.max(...group.items.map(n => nodeSize(n)[dimension]));
-      // Keep intentional large spaces; only expand cramped ones.
       const center = previous ? Math.max(originalCenter, previous.center + (previous.extent + extent) / 2 + 50) : originalCenter;
       group.items.forEach(n => positions.set(n.id, center));
       previous = { center, extent };
@@ -158,19 +151,12 @@ function NodeEditor({ node, maxWeek, onApply, onClose }) {
 }
 
 function CanvasContent({ project }) {
-  const [startup] = useState(readWbs);
   const [sample] = useState(() => makeInitialWbs(project.durationWeeks));
-  const [nodes, setNodes, onNodesChange] = useNodesState(startup.kind === 'success' ? startup.data.nodes : sample.nodes);
-  const [edges, setEdges, onEdgesChange] = useEdgesState(startup.kind === 'success' ? startup.data.edges : sample.edges);
-  const [viewport, setViewport] = useState(startup.kind === 'success' ? startup.data.viewport : DEFAULT_VIEWPORT);
+  const [nodes, setNodes, onNodesChange] = useNodesState(sample.nodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState(sample.edges);
+  const [viewport, setViewport] = useState(DEFAULT_VIEWPORT);
   
-  const [status, setStatus] = useState(
-    initialGraph?.nodes?.length 
-      ? 'Gemini AI로 1~8주차 거시적 WBS 뼈대를 성공적으로 생성했습니다.' 
-      : startup.kind === 'success' 
-      ? '기존 WBS 저장 데이터를 복원했습니다.' 
-      : '예시 WBS입니다. 관문 노드는 3지선다 확장이 가능하며, 일반 노드는 가이드 패널이 열립니다.'
-  );
+  const [status, setStatus] = useState(`[${project.idea}] 주제로 AI WBS 뼈대를 생성하는 중입니다...`);
 
   // 기존 NodeEditor 제어 상태
   const [editingId, setEditingId] = useState(null);
@@ -179,7 +165,7 @@ function CanvasContent({ project }) {
   const [selectedSideNode, setSelectedSideNode] = useState(null);
   const [isSidePanelOpen, setIsSidePanelOpen] = useState(false);
 
-  // 💡 3지선다 브랜치 모달 제어 상태
+  // 3지선다 브랜치 모달 제어 상태
   const [isBranchModalOpen, setIsBranchModalOpen] = useState(false);
   const [selectedGateNode, setSelectedGateNode] = useState(null);
   const [branchData, setBranchData] = useState(null);
@@ -191,12 +177,77 @@ function CanvasContent({ project }) {
   const { screenToFlowPosition, getNodes, getEdges, getViewport, deleteElements, fitView } = useReactFlow();
   const fitTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(fitTimerRef.current), []);
+
   const fitAfterLayout = useCallback(() => {
     clearTimeout(fitTimerRef.current);
     fitTimerRef.current = setTimeout(() => fitView({ padding: 0.22, maxZoom: 1, duration: 300 }), 100);
   }, [fitView]);
+
+  // 💡 백엔드 WBS 작업순서 역전 및 순환 루프 검증 연동 함수
+  const runWbsValidation = useCallback(async (currentNodes, currentEdges) => {
+    try {
+      const normalizedNodes = currentNodes.map((n) => ({
+        ...n,
+        data: {
+          ...n.data,
+          start_week: n.data?.startWeek ?? n.data?.start_week ?? 1,
+          end_week: n.data?.endWeek ?? n.data?.end_week ?? 1,
+        },
+      }));
+
+      const result = await validateWbsGraphApi(normalizedNodes, currentEdges);
+      const flaggedNodes = injectErrorFlagsToNodes(currentNodes, result);
+      setNodes(flaggedNodes);
+
+      if (!result.is_valid) {
+        const firstMsg = result.error_details?.[0]?.message || '작업 순서 또는 순환 오류가 감지되었습니다.';
+        setStatus(`⚠️ 오류 감지: ${firstMsg}`);
+        console.warn('[WBS 순서/순환 오류 감지]', result.error_details);
+      }
+    } catch (err) {
+      console.error('검증 엔진 호출 실패:', err);
+    }
+  }, [setNodes]);
+
+  // 💡 새 주제 입력 시 기존 로컬스토리지 덮어쓰기를 방지하고 AI로 새 WBS 뼈대 생성
+  useEffect(() => {
+    let isMounted = true;
+
+    async function initNewProjectGraph() {
+      localStorage.removeItem(WBS_STORAGE_KEY);
+
+      try {
+        const res = await generateWbs({
+          idea: project.idea,
+          durationWeeks: project.durationWeeks,
+          teamSize: project.teamSize || 4,
+        });
+
+        if (!isMounted) return;
+
+        const graph = transformWbsToGraph(res);
+        if (graph?.nodes?.length > 0) {
+          setNodes(graph.nodes);
+          setEdges(graph.edges || []);
+          setStatus(`Gemini AI로 [${project.idea}] 1~${project.durationWeeks}주차 거시적 WBS 뼈대를 생성했습니다.`);
+          fitAfterLayout();
+          await runWbsValidation(graph.nodes, graph.edges || []);
+          return;
+        }
+      } catch (err) {
+        console.warn('AI WBS 자동 생성 실패, 기본 템플릿 사용:', err);
+      }
+
+      if (isMounted) {
+        setStatus('기본 WBS 템플릿이 로드되었습니다. 기존 저장본을 보려면 [불러오기]를 눌러주세요.');
+      }
+    }
+
+    initNewProjectGraph();
+    return () => { isMounted = false; };
+  }, [project, setNodes, setEdges, fitAfterLayout, runWbsValidation]);
+
   const arrange = () => {
-    // Use controlled state, including the latest selected flags.
     const ids = new Set(nodes.filter(node => node.selected).map(node => node.id));
     if (ids.size < 2) {
       setStatus('선택 배치는 노드를 2개 이상 선택해야 합니다. Shift를 누르고 노드들을 클릭해 주세요.');
@@ -210,6 +261,7 @@ function CanvasContent({ project }) {
       setStatus(moved ? `선택한 ${ids.size}개 중 ${moved}개 노드의 위치를 정렬했습니다. 나머지 노드는 유지합니다.` : '선택한 노드들이 이미 같은 정렬 위치에 있습니다.');
     } catch { setStatus('선택 배치에 실패했습니다. 오류 확인이 필요합니다.'); }
   };
+
   const exportLayoutData = () => {
     const payload = {
       nodes: getNodes().map(node => ({ id: node.id, type: node.type, position: node.position, measured: node.measured, width: node.width, height: node.height, data: node.data })),
@@ -238,6 +290,7 @@ function CanvasContent({ project }) {
     fitAfterLayout();
     setStatus('현재 배치의 좌우·상하 순서를 기준으로 줄과 간격을 정돈했습니다. 배치 되돌리기로 취소할 수 있습니다.');
   };
+
   const undoLayout = () => {
     const previous = layoutUndoRef.current;
     if (!previous) { setStatus('되돌릴 배치가 없습니다.'); return; }
@@ -246,12 +299,12 @@ function CanvasContent({ project }) {
     fitAfterLayout();
     setStatus('정돈 직전 위치로 되돌렸습니다.');
   };
+
   const editingNode = nodes.find((n) => n.id === editingId);
   const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data.endWeek || 1));
 
-  // 💡 1. 캔버스 노드 단일 클릭 이벤트: 관문 노드는 3지선다 모달 호출, 일반 노드는 사이드패널 오픈
+  // 1. 캔버스 노드 단일 클릭 이벤트: 관문 노드는 3지선다 모달 호출, 일반 노드는 사이드패널 오픈
   const handleNodeClick = useCallback(async (event, node) => {
-    // A. 관문 노드(Gate)인 경우: 백엔드 3지선다 옵션 API 호출 후 모달 오픈
     if (node.type === 'gate' || node.data?.isMilestone) {
       setSelectedGateNode(node);
       setStatus(`[${node.data?.label}] 관문 노드의 3지선다 대안을 AI로 탐색 중입니다...`);
@@ -269,7 +322,6 @@ function CanvasContent({ project }) {
         setStatus('3지선다 대안을 확인하고 원하는 구현 방식을 선택해 주세요.');
       } catch (err) {
         console.error('3지선다 조회 실패:', err);
-        // Fallback: 기본 템플릿 모달 띄우기
         setBranchData({
           stage_name: node.data?.label,
           options: [
@@ -283,20 +335,18 @@ function CanvasContent({ project }) {
       return;
     }
 
-    // B. 일반 노드인 경우: 우측 실무 가이드 사이드패널 열기
     setSelectedSideNode(node);
     setIsSidePanelOpen(true);
   }, [project, decisionHistory]);
 
-  // 💡 2. 3지선다 옵션 채택(Accept) 시 신규 하위 노드와 엣지를 동적으로 확장하는 상태 전이 핸들러
-  const handleSelectOption = useCallback((chosenOption) => {
+  // 2. 3지선다 옵션 채택(Accept) 시 신규 하위 노드와 엣지를 동적으로 확장하는 상태 전이 핸들러
+  const handleSelectOption = useCallback(async (chosenOption) => {
     if (!selectedGateNode) return;
 
     const parentPos = selectedGateNode.position || { x: 100, y: 100 };
     const newNodeId = `branch-${Date.now()}`;
     const nextWeek = (selectedGateNode.data?.startWeek || 1) + 1;
 
-    // 부모 관문 노드 우측(+260px), 약간 아래(+40px)에 새 작업 노드 배치
     const newNode = {
       id: newNodeId,
       type: 'task',
@@ -308,7 +358,7 @@ function CanvasContent({ project }) {
         id: newNodeId,
         label: chosenOption.title,
         description: chosenOption.description,
-        tools: chosenOption.tools || [chosenOption.title.split(' ')[0]],
+        tools: chosenOption.tools || chosenOption.recommended_tools || [chosenOption.title.split(' ')[0]],
         checklist: [`${chosenOption.title} 환경 설정 및 스키마 검증`],
         startWeek: nextWeek,
         endWeek: nextWeek,
@@ -319,7 +369,6 @@ function CanvasContent({ project }) {
       },
     };
 
-    // 부모 관문 노드와 새 작업 노드를 연결하는 Smoothstep 엣지 생성
     const newEdge = {
       id: `e-${selectedGateNode.id}-${newNodeId}`,
       source: selectedGateNode.id,
@@ -329,17 +378,20 @@ function CanvasContent({ project }) {
       style: { stroke: '#4f46e5', strokeWidth: 2 },
     };
 
-    // 캔버스 상태 갱신
-    setNodes((prev) => [...prev, newNode]);
-    setEdges((prev) => [...prev, newEdge]);
+    const updatedNodes = [...nodes, newNode];
+    const updatedEdges = [...edges, newEdge];
+
+    setNodes(updatedNodes);
+    setEdges(updatedEdges);
     setDecisionHistory((prev) => [...prev, chosenOption.title]);
 
     setIsBranchModalOpen(false);
     setSelectedGateNode(null);
     setStatus(`[${chosenOption.title}] 방식을 채택하여 하위 작업이 캔버스에 확장되었습니다.`);
-  }, [selectedGateNode, setNodes, setEdges]);
 
-  // 노드 더블클릭 이벤트: 기존 NodeEditor 열기
+    await runWbsValidation(updatedNodes, updatedEdges);
+  }, [selectedGateNode, nodes, edges, setNodes, setEdges, runWbsValidation]);
+
   const handleNodeDoubleClick = useCallback((_, node) => {
     setEditingId(node.id);
   }, []);
@@ -376,11 +428,14 @@ function CanvasContent({ project }) {
     setStatus('새 노드를 빈자리에 추가했습니다. 정돈할 노드를 선택하고 선택 노드 정렬을 누르세요.');
   }, [screenToFlowPosition, setNodes, setEdges]);
 
-  const connect = useCallback((connection) => {
+  // 두 노드를 연결할 때 즉시 작업 순서 역전 및 순환 루프 검증 실행
+  const connect = useCallback(async (connection) => {
     if (!connection.source || !connection.target || connection.source === connection.target) return;
-    setEdges((list) => addEdge({ ...connection, type: 'smoothstep' }, list));
-    setStatus('선후 관계 연결 요청을 처리했습니다.');
-  }, [setEdges]);
+    const updatedEdges = addEdge({ ...connection, type: 'smoothstep' }, edges);
+    setEdges(updatedEdges);
+    setStatus('선후 관계 연결을 처리하고 작업 순서를 검증했습니다.');
+    await runWbsValidation(nodes, updatedEdges);
+  }, [nodes, edges, setEdges, runWbsValidation]);
 
   const reconnect = useCallback((oldEdge, connection) => {
     if (!connection.source || !connection.target || connection.source === connection.target) {
@@ -408,6 +463,7 @@ function CanvasContent({ project }) {
     try {
       const result = await deleteElements({ edges: selected.map(edge => ({ id: edge.id })) });
       setStatus(`연결선 ${result.deletedEdges.length}개를 삭제했습니다. 노드는 유지합니다.`);
+      await runWbsValidation(getNodes(), getEdges());
     } catch { setStatus('연결선 삭제에 실패했습니다.'); }
     finally { deletingRef.current = false; }
   };
@@ -421,11 +477,12 @@ function CanvasContent({ project }) {
     try {
       const result = await deleteElements({ nodes: selectedNodes.map((n) => ({ id: n.id })), edges: selectedEdges.map((e) => ({ id: e.id })) });
       setStatus(`노드 ${result.deletedNodes.length}개, 연결선 ${result.deletedEdges.length}개를 삭제했습니다.`);
+      await runWbsValidation(getNodes(), getEdges());
     } catch { setStatus('삭제에 실패했습니다.'); }
     finally { deletingRef.current = false; }
   };
 
-  // 💡 3. 백엔드 경량 로컬 JSON 파일로 WBS 저장 (/api/storage/save)
+  // 3. 백엔드 경량 로컬 JSON 파일로 WBS 저장 (/api/storage/save)
   const save = async () => {
     try {
       const payload = {
@@ -435,11 +492,9 @@ function CanvasContent({ project }) {
         viewport: getViewport(),
       };
       
-      // 로컬 스토리지 캐싱 유지
       const clean = validateWbs(payload);
       localStorage.setItem(WBS_STORAGE_KEY, JSON.stringify({ version: 2, ...clean }));
 
-      // 백엔드 StorageService로 영구 보존
       const targetProjectId = project?.id || 'my_wbs_project';
       const response = await fetch('http://localhost:8000/api/storage/save', {
         method: 'POST',
@@ -458,7 +513,7 @@ function CanvasContent({ project }) {
     }
   };
 
-  // 💡 4. 백엔드 경량 로컬 JSON 파일에서 WBS 복원 (/api/storage/project/{id})
+  // 4. 백엔드 경량 로컬 JSON 파일에서 WBS 복원 (/api/storage/project/{id})
   const load = async () => {
     try {
       const targetProjectId = project?.id || 'my_wbs_project';
@@ -473,11 +528,11 @@ function CanvasContent({ project }) {
           setEditingId(null);
           setIsSidePanelOpen(false);
           setStatus(`백엔드 파일(${targetProjectId}.json)에서 WBS를 성공적으로 복원했습니다.`);
+          await runWbsValidation(loadedData.nodes, loadedData.edges || []);
           return;
         }
       }
       
-      // 백엔드 파일이 없거나 404인 경우 로컬스토리지 복원 시도
       const result = readWbs();
       if (result.kind !== 'success') {
         setStatus(result.kind === 'missing' ? '저장된 WBS가 없습니다.' : '저장 데이터 오류입니다.');
@@ -489,6 +544,7 @@ function CanvasContent({ project }) {
       setEditingId(null);
       setIsSidePanelOpen(false);
       setStatus('브라우저 캐시에서 WBS를 복원했습니다.');
+      await runWbsValidation(result.data.nodes, result.data.edges);
     } catch (err) {
       console.error('불러오기 에러:', err);
       setStatus('불러오기에 실패했습니다: ' + err.message);
@@ -507,6 +563,7 @@ function CanvasContent({ project }) {
         onNodesChange={onNodesChange} 
         onEdgesChange={onEdgesChange} 
         onConnect={connect} 
+        onReconnect={reconnect}
         isValidConnection={(c) => Boolean(c.source && c.target && c.source !== c.target)} 
         onNodeClick={handleNodeClick}
         onNodeDoubleClick={handleNodeDoubleClick}
@@ -554,13 +611,15 @@ function CanvasContent({ project }) {
           node={editingNode} 
           maxWeek={maxWeek} 
           onClose={() => setEditingId(null)} 
-          onApply={(id, data) => { 
-            setNodes((list) => list.map((n) => n.id === id ? { ...n, data } : n)); 
+          onApply={async (id, data) => { 
+            const updatedNodes = nodes.map((n) => n.id === id ? { ...n, data } : n);
+            setNodes(updatedNodes); 
             if (selectedSideNode?.id === id) {
               setSelectedSideNode(prev => ({ ...prev, data }));
             }
             setEditingId(null); 
-            setStatus('WBS 정보를 적용했습니다. 저장 버튼을 눌러 보관해 주세요.'); 
+            setStatus('WBS 정보를 적용했습니다.'); 
+            await runWbsValidation(updatedNodes, edges);
           }} 
         />
       )}
