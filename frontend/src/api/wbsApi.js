@@ -153,3 +153,110 @@ export function injectErrorFlagsToNodes(nodes, validationResult) {
     };
   });
 }
+/**
+ * 7. AI 기반 신규·수정 노드 일정 및 개발 단계 적합성 판별 API 호출
+ */
+export async function checkNodeScheduleWithAi({
+  projectIdea,
+  totalWeeks,
+  targetNode,
+  existingNodes,
+  edges,
+}) {
+  const response = await fetch(`${API_BASE_URL}/api/wbs/ai-check-node`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      project_idea: projectIdea || '소프트웨어 개발 프로젝트',
+      total_weeks: Number(totalWeeks || 8),
+      target_node: {
+        id: targetNode.id,
+        label: targetNode.data?.label || '',
+        stage: targetNode.data?.stage || '개발',
+        start_week: Number(targetNode.data?.startWeek ?? 1),
+        end_week: Number(targetNode.data?.endWeek ?? 1),
+      },
+      existing_nodes: existingNodes.map((n) => ({
+        id: n.id,
+        label: n.data?.label || '',
+        stage: n.data?.stage || '개발',
+        start_week: Number(n.data?.startWeek ?? 1),
+        end_week: Number(n.data?.endWeek ?? 1),
+      })),
+      edges: edges.map((e) => ({
+        source: e.source,
+        target: e.target,
+      })),
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || 'AI 일정 적합성 검증 API 호출 실패');
+  }
+
+  return await response.json(); // { is_fit, message, recommended_start_week, recommended_end_week }
+}
+
+/**
+ * 8. AI 일정 적합성 판별 결과를 대상 노드의 오류 플래그(hasError)에 반영
+ */
+export function applyAiNodeCheckResult(nodes, targetNodeId, aiResult) {
+  if (aiResult.is_fit) return nodes;
+
+  const fullMessage = `${aiResult.message} (권장: ${aiResult.recommended_start_week}~${aiResult.recommended_end_week}주차)`;
+
+  return nodes.map((node) => {
+    if (node.id !== targetNodeId) return node;
+
+    return {
+      ...node,
+      data: {
+        ...node.data,
+        hasError: true,
+        errorType: 'AI_SCHEDULE_MISMATCH',
+        errorMessage: fullMessage,
+      },
+      style: {
+        ...node.style,
+        border: '2px solid #EF4444',
+        backgroundColor: '#FEF2F2',
+      },
+    };
+  });
+}
+/**
+ * 9. 확정된 WBS 노드를 GitHub Issues로 일괄 발행
+ */
+export async function exportWbsToGitHub({ token, owner, repo, nodes }) {
+  const formattedNodes = nodes.map((n) => ({
+    title: n.data?.label || '새 작업',
+    week: Number(n.data?.startWeek ?? 1),
+    category: String(n.data?.category || n.data?.stage || 'common').toLowerCase(),
+    description: n.data?.description || '',
+    tools: Array.isArray(n.data?.tools) ? n.data.tools : [],
+    checklist: Array.isArray(n.data?.checklist) ? n.data.checklist : [],
+  }));
+
+  const response = await fetch(`${API_BASE_URL}/api/github/export`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      token: token.trim(),
+      owner: owner.trim(),
+      repo: repo.trim(),
+      nodes: formattedNodes,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || 'GitHub 이슈 발행에 실패했습니다.');
+  }
+
+  return await response.json(); // { success, total_created, created_issue_urls }
+}

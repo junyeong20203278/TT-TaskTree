@@ -1,9 +1,19 @@
 import { memo } from 'react';
 import { Handle, Position } from '@xyflow/react';
+import WarningBadge from './WarningBadge';
 
 export default memo(function GateNode({ id, data, selected }) {
   return (
-    <article className={`wbs-gate${selected ? ' is-selected' : ''}`} title={`ID: ${id} / 단계: ${data.stage}`}>
+    <article
+      className={`wbs-gate${selected ? ' is-selected' : ''}`}
+      title={data.hasError ? data.errorMessage : `ID: ${id} / 단계: ${data.stage}`}
+      style={{ position: 'relative' }}
+    >
+      <WarningBadge
+        hasError={data.hasError}
+        errorType={data.errorType}
+        errorMessage={data.errorMessage}
+      />
       <div className="wbs-gate-diamond" />
       <Handle type="target" position={Position.Left} />
       <div className="wbs-gate-content">

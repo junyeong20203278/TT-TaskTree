@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { 
   ReactFlow, 
   ReactFlowProvider, 
@@ -18,16 +18,20 @@ import './Canvas.css';
 import ProjectInitModal from './ProjectInitModal';
 import TaskNode from './TaskNode';
 import GateNode from './GateNode';
-import SidePanel from '../SidePanel';
+import SidePanel from './SidePanel';
 import BranchModal from '../BranchModal';
+import GitHubExportModal from './GitHubExportModal';
 
 import { makeInitialWbs, readWbs, validateWbs, WBS_STORAGE_KEY, DEFAULT_VIEWPORT } from './wbsData';
 import { generateWbs, fetchBranchOptions, validateWbsGraphApi, injectErrorFlagsToNodes } from '../../api/wbsApi'; 
 import { transformWbsToGraph } from '../../utils/parser';
 
+const PROJECT_META_KEY = 'tt_wbs_project_meta_v2';
 const nodeTypes = { task: TaskNode, gate: GateNode };
 const nodeOrigin = [0.5, 0.5];
 const snapGrid = [20, 20];
+const WEEK_COLUMN_WIDTH = 300;
+const WEEK_COLUMN_START_X = -150;
 
 function nodeSize(node) {
   const fallback = node.type === 'gate' ? { width: 210, height: 210 } : { width: 220, height: 170 };
@@ -84,6 +88,174 @@ function tidyPositions(nodes, ids) {
   const xs = alignAxis('x', 'width');
   const ys = alignAxis('y', 'height');
   return nodes.map(n => ids.has(n.id) ? { ...n, position: { x: xs.get(n.id), y: ys.get(n.id) } } : n);
+}
+
+function arrangeByWeekColumns(nodes) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return nodes;
+  const byWeek = new Map();
+  for (const n of nodes) {
+    const w = Math.max(1, Number(n.data?.startWeek ?? n.data?.start_week ?? 1));
+    if (!byWeek.has(w)) byWeek.set(w, []);
+    byWeek.get(w).push(n);
+  }
+
+  const nextMap = new Map();
+  for (const [week, group] of byWeek.entries()) {
+    const colCenterX = WEEK_COLUMN_START_X + (week - 1) * WEEK_COLUMN_WIDTH + WEEK_COLUMN_WIDTH / 2;
+    const sorted = [...group].sort((a, b) => (a.position?.y ?? 0) - (b.position?.y ?? 0) || a.id.localeCompare(b.id));
+    let currentY = 60;
+    sorted.forEach((n, idx) => {
+      const h = nodeSize(n).height;
+      const y = idx === 0 ? currentY : currentY + h / 2 + 48;
+      nextMap.set(n.id, {
+        ...n,
+        position: {
+          x: colCenterX,
+          y,
+        },
+      });
+      currentY = y + h / 2;
+    });
+  }
+
+  return nodes.map((n) => nextMap.get(n.id) || n);
+}
+
+function WeekSwimlanes({ totalWeeks }) {
+  const { x, y, zoom } = useViewport();
+  const weeks = Array.from({ length: Math.max(1, totalWeeks) }, (_, idx) => idx + 1);
+
+  return (
+    <div
+      aria-hidden="true"
+      style={{
+        position: 'absolute',
+        inset: 0,
+        pointerEvents: 'none',
+        overflow: 'hidden',
+        zIndex: 0,
+      }}
+    >
+      <div
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          transform: `translate(${x}px, ${y}px) scale(${zoom})`,
+          transformOrigin: '0 0',
+        }}
+      >
+        {weeks.map((week, idx) => {
+          const left = WEEK_COLUMN_START_X + idx * WEEK_COLUMN_WIDTH;
+          const isEven = idx % 2 === 1;
+          return (
+            <div
+              key={week}
+              style={{
+                position: 'absolute',
+                left,
+                top: -2000,
+                width: WEEK_COLUMN_WIDTH,
+                height: 5000,
+                backgroundColor: isEven ? 'rgba(226, 232, 240, 0.35)' : 'rgba(248, 250, 252, 0.25)',
+                borderRight: '1px dashed #cbd5e1',
+                boxSizing: 'border-box',
+              }}
+            >
+              <div
+                style={{
+                  position: 'sticky',
+                  top: 2080,
+                  display: 'inline-block',
+                  marginLeft: 12,
+                  padding: '3px 10px',
+                  borderRadius: 999,
+                  backgroundColor: '#e2e8f0',
+                  color: '#334155',
+                  fontSize: 12,
+                  fontWeight: 700,
+                }}
+              >
+                {week}주차
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function computePreConnectSuggestion(targetNode, allNodes, allEdges, maxDurationWeeks) {
+  if (!targetNode || allNodes.length <= 1) return null;
+
+  const others = allNodes.filter((n) => n.id !== targetNode.id);
+  const label = (targetNode.data?.label || '').toLowerCase();
+  const stage = (targetNode.data?.stage || '').toLowerCase();
+
+  const keywords = [
+    { keys: ['기획', '요구', '설계', '와이어', '명세'], weightStage: 'planning' },
+    { keys: ['db', '데이터베이스', '스키마', '백엔드', 'api', '서버', '인증'], weightStage: 'backend' },
+    { keys: ['ui', '화면', '프론트', '컴포넌트', '레이아웃', '디자인', '페이지'], weightStage: 'frontend' },
+    { keys: ['테스트', 'qa', '버그', '배포', 'ci', 'cd', '운영', '시연'], weightStage: 'devops' },
+  ];
+
+  const matchedRule = keywords.find((rule) =>
+    rule.keys.some((k) => label.includes(k) || stage.includes(k))
+  );
+
+  let bestPrevNode = null;
+  let bestScore = -1;
+
+  for (const candidate of others) {
+    if (candidate.type === 'gate' && (candidate.data?.startWeek || 1) >= maxDurationWeeks) continue;
+
+    const cLabel = (candidate.data?.label || '').toLowerCase();
+    const cStage = (candidate.data?.stage || '').toLowerCase();
+    let score = 0;
+
+    if (matchedRule) {
+      if (cStage.includes(matchedRule.weightStage)) score += 5;
+      if (matchedRule.keys.some((k) => cLabel.includes(k))) score += 4;
+    }
+    if (stage && stage !== '미정' && cStage === stage) score += 3;
+
+    const cEnd = Number(candidate.data?.endWeek ?? 1);
+    if (score > bestScore || (score === bestScore && bestPrevNode && cEnd < Number(bestPrevNode.data?.endWeek ?? 1))) {
+      bestScore = score;
+      bestPrevNode = candidate;
+    }
+  }
+
+  if (!bestPrevNode) {
+    const sorted = [...others].sort((a, b) => Number(a.data?.endWeek ?? 1) - Number(b.data?.endWeek ?? 1));
+    bestPrevNode = sorted[Math.min(1, sorted.length - 1)];
+  }
+
+  const prevEndWeek = Number(bestPrevNode?.data?.endWeek ?? 1);
+  const currentDuration = Math.max(
+    0,
+    Number(targetNode.data?.endWeek ?? 1) - Number(targetNode.data?.startWeek ?? 1)
+  );
+
+  const recStart = Math.min(maxDurationWeeks, Math.max(1, prevEndWeek + (prevEndWeek === 1 ? 1 : 0)));
+  const recEnd = Math.min(maxDurationWeeks, recStart + currentDuration);
+
+  const alreadyConnected = allEdges.some(
+    (e) => e.source === bestPrevNode.id && e.target === targetNode.id
+  );
+
+  return {
+    nodeId: targetNode.id,
+    label: targetNode.data?.label || '새 작업',
+    startWeek: recStart,
+    endWeek: recEnd,
+    suggestedSourceId: alreadyConnected ? null : bestPrevNode.id,
+    suggestedSourceLabel: alreadyConnected ? null : (bestPrevNode.data?.label || bestPrevNode.id),
+    suggestedStage: bestPrevNode.data?.stage && bestPrevNode.data.stage !== '미정'
+      ? bestPrevNode.data.stage
+      : targetNode.data?.stage,
+  };
 }
 
 function CanvasToolbar() {
@@ -150,41 +322,158 @@ function NodeEditor({ node, maxWeek, onApply, onClose }) {
   );
 }
 
-function CanvasContent({ project }) {
+function CanvasContent({ project, onGoHome }) {
+  const [initialGraph] = useState(() => {
+    if (project._initialGraph?.nodes?.length > 0) {
+      return project._initialGraph;
+    }
+    try {
+      const raw = localStorage.getItem(WBS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed?.nodes) && parsed.nodes.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // 파싱 실패 시 기본 템플릿 폴백
+    }
+    return null;
+  });
+
   const [sample] = useState(() => makeInitialWbs(project.durationWeeks));
-  const [nodes, setNodes, onNodesChange] = useNodesState(sample.nodes);
-  const [edges, setEdges, onEdgesChange] = useEdgesState(sample.edges);
-  const [viewport, setViewport] = useState(DEFAULT_VIEWPORT);
-  
-  const [status, setStatus] = useState(`[${project.idea}] 주제로 AI WBS 뼈대를 생성하는 중입니다...`);
+  const [nodes, setNodes, onNodesChange] = useNodesState(initialGraph ? initialGraph.nodes : sample.nodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState(initialGraph ? initialGraph.edges || [] : sample.edges);
+  const [viewport, setViewport] = useState(initialGraph?.viewport || DEFAULT_VIEWPORT);
 
-  // 기존 NodeEditor 제어 상태
+  const [status, setStatus] = useState(
+    initialGraph
+      ? `[${project.idea}] 캔버스를 불러왔습니다.`
+      : `[${project.idea}] 주제로 AI WBS 뼈대를 생성하는 중입니다...`
+  );
+
+  // 필터·검색 상태
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('전체');
+  const [weekFilter, setWeekFilter] = useState('전체');
+
   const [editingId, setEditingId] = useState(null);
-
-  // SidePanel(실무 가이드 패널) 제어 상태
-  const [selectedSideNode, setSelectedSideNode] = useState(null);
+  const [selectedSideNodeId, setSelectedSideNodeId] = useState(null);
   const [isSidePanelOpen, setIsSidePanelOpen] = useState(false);
 
-  // 3지선다 브랜치 모달 제어 상태
   const [isBranchModalOpen, setIsBranchModalOpen] = useState(false);
   const [selectedGateNode, setSelectedGateNode] = useState(null);
   const [branchData, setBranchData] = useState(null);
   const [decisionHistory, setDecisionHistory] = useState([]);
 
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [ghToken, setGhToken] = useState(() => localStorage.getItem('tt_gh_token') || '');
+  const [ghRepoFull, setGhRepoFull] = useState(() => localStorage.getItem('tt_gh_repo') || '');
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  const [weekFixSuggestion, setWeekFixSuggestion] = useState(null);
+
   const canvasRef = useRef(null);
   const deletingRef = useRef(false);
   const layoutUndoRef = useRef(null);
+  const isRestoredRef = useRef(Boolean(initialGraph));
+  const clickTimerRef = useRef(null);
   const { screenToFlowPosition, getNodes, getEdges, getViewport, deleteElements, fitView } = useReactFlow();
   const fitTimerRef = useRef(null);
-  useEffect(() => () => clearTimeout(fitTimerRef.current), []);
+  useEffect(() => {
+    return () => {
+      clearTimeout(fitTimerRef.current);
+      clearTimeout(clickTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!status) return;
+    if (weekFixSuggestion || status.startsWith('⚠️')) return;
+
+    const timer = setTimeout(() => {
+      setStatus('');
+    }, 3500);
+    return () => clearTimeout(timer);
+  }, [status, weekFixSuggestion]);
+
+  const selectedSideNode = nodes.find((n) => n.id === selectedSideNodeId) || null;
+  const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data?.endWeek || 1));
+
+  const hasActiveFilter = Boolean(
+    searchQuery.trim() || statusFilter !== '전체' || weekFilter !== '전체'
+  );
+
+  const matchedNodeIds = useMemo(() => {
+    if (!hasActiveFilter) return null;
+    const q = searchQuery.trim().toLowerCase();
+    const targetWeek = weekFilter === '전체' ? null : Number(weekFilter);
+
+    const ids = new Set();
+    for (const n of nodes) {
+      const label = String(n.data?.label || '').toLowerCase();
+      const stage = String(n.data?.stage || '').toLowerCase();
+      const assignee = String(n.data?.assignee || '').toLowerCase();
+      const nodeStatus = n.data?.status || '대기';
+      const startW = Number(n.data?.startWeek ?? 1);
+      const endW = Number(n.data?.endWeek ?? startW);
+
+      const matchQuery = !q || label.includes(q) || stage.includes(q) || assignee.includes(q);
+      const matchStatus = statusFilter === '전체' || nodeStatus === statusFilter;
+      const matchWeek = targetWeek === null || (targetWeek >= startW && targetWeek <= endW);
+
+      if (matchQuery && matchStatus && matchWeek) {
+        ids.add(n.id);
+      }
+    }
+    return ids;
+  }, [nodes, searchQuery, statusFilter, weekFilter, hasActiveFilter]);
+
+  const displayNodes = useMemo(() => {
+    if (!matchedNodeIds) return nodes;
+    return nodes.map((n) => {
+      const isMatch = matchedNodeIds.has(n.id);
+      return {
+        ...n,
+        style: {
+          ...n.style,
+          opacity: isMatch ? 1 : 0.2,
+          pointerEvents: isMatch ? 'auto' : 'none',
+          transition: 'opacity 0.18s ease',
+        },
+      };
+    });
+  }, [nodes, matchedNodeIds]);
+
+  const displayEdges = useMemo(() => {
+    if (!matchedNodeIds) return edges;
+    return edges.map((e) => {
+      const bothMatch = matchedNodeIds.has(e.source) && matchedNodeIds.has(e.target);
+      return {
+        ...e,
+        style: {
+          ...e.style,
+          opacity: bothMatch ? 1 : 0.12,
+          transition: 'opacity 0.18s ease',
+        },
+      };
+    });
+  }, [edges, matchedNodeIds]);
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setStatusFilter('전체');
+    setWeekFilter('전체');
+  };
 
   const fitAfterLayout = useCallback(() => {
     clearTimeout(fitTimerRef.current);
     fitTimerRef.current = setTimeout(() => fitView({ padding: 0.22, maxZoom: 1, duration: 300 }), 100);
   }, [fitView]);
 
-  // 💡 백엔드 WBS 작업순서 역전 및 순환 루프 검증 연동 함수
-  const runWbsValidation = useCallback(async (currentNodes, currentEdges) => {
+  const runWbsValidation = useCallback(async (currentNodes, currentEdges, focusNodeId = null) => {
     try {
       const normalizedNodes = currentNodes.map((n) => ({
         ...n,
@@ -197,24 +486,147 @@ function CanvasContent({ project }) {
 
       const result = await validateWbsGraphApi(normalizedNodes, currentEdges);
       const flaggedNodes = injectErrorFlagsToNodes(currentNodes, result);
-      setNodes(flaggedNodes);
+
+      const connectedIds = new Set();
+      currentEdges.forEach((e) => {
+        connectedIds.add(e.source);
+        connectedIds.add(e.target);
+      });
+      const isolatedNodes = currentNodes.length > 1
+        ? currentNodes.filter((n) => !connectedIds.has(n.id))
+        : [];
 
       if (!result.is_valid) {
-        const firstMsg = result.error_details?.[0]?.message || '작업 순서 또는 순환 오류가 감지되었습니다.';
+        const firstErr = result.error_details?.[0] || {};
+        const firstMsg = firstErr.message || '작업 순서 또는 순환 오류가 감지되었습니다.';
+
+        const targetId = firstErr.target_node_id || firstErr.node_id || firstErr.target;
+        const targetNode = currentNodes.find((n) => n.id === targetId);
+        const incomingEdges = currentEdges.filter((e) => e.target === targetId);
+        const maxPrevEnd = incomingEdges.reduce((maxW, edge) => {
+          const srcNode = currentNodes.find((n) => n.id === edge.source);
+          return Math.max(maxW, Number(srcNode?.data?.endWeek ?? 1));
+        }, 1);
+
+        const duration = targetNode
+          ? Math.max(0, Number(targetNode.data?.endWeek ?? 1) - Number(targetNode.data?.startWeek ?? 1))
+          : 0;
+        const recStart = Number(firstErr.recommended_start_week ?? firstErr.suggested_start_week ?? maxPrevEnd);
+        const recEnd = Number(firstErr.recommended_end_week ?? firstErr.suggested_end_week ?? (recStart + duration));
+
+        if (targetNode) {
+          setWeekFixSuggestion({
+            nodeId: targetNode.id,
+            label: targetNode.data?.label || targetNode.id,
+            startWeek: recStart,
+            endWeek: recEnd,
+            suggestedSourceId: null,
+            suggestedSourceLabel: null,
+          });
+        } else {
+          setWeekFixSuggestion(null);
+        }
+
+        setNodes(flaggedNodes);
         setStatus(`⚠️ 오류 감지: ${firstMsg}`);
-        console.warn('[WBS 순서/순환 오류 감지]', result.error_details);
+      } else if (isolatedNodes.length > 0) {
+        const targetIso =
+          (focusNodeId && isolatedNodes.find((n) => n.id === focusNodeId)) ||
+          isolatedNodes[isolatedNodes.length - 1];
+
+        const preSuggestion = computePreConnectSuggestion(
+          targetIso,
+          currentNodes,
+          currentEdges,
+          project.durationWeeks || 8
+        );
+
+        setWeekFixSuggestion(preSuggestion);
+        setNodes(flaggedNodes);
+
+        if (preSuggestion?.suggestedSourceLabel) {
+          setStatus(
+            `💡 AI 사전 분석: [${preSuggestion.label}] 작업은 ${preSuggestion.startWeek}~${preSuggestion.endWeek}주차 및 [${preSuggestion.suggestedSourceLabel}] 후속 연결을 권장합니다.`
+          );
+        } else {
+          setStatus(`💡 AI 사전 분석: [${targetIso.data?.label}] 노드를 기존 흐름과 연결해 주세요.`);
+        }
+      } else {
+        setWeekFixSuggestion(null);
+        setNodes(flaggedNodes);
+        setStatus('✅ WBS 작업 순서 및 의존성 검증 완료 (이상 없음)');
       }
     } catch (err) {
       console.error('검증 엔진 호출 실패:', err);
     }
-  }, [setNodes]);
+  }, [setNodes, project.durationWeeks]);
 
-  // 💡 새 주제 입력 시 기존 로컬스토리지 덮어쓰기를 방지하고 AI로 새 WBS 뼈대 생성
+  const applyRecommendedWeeks = async () => {
+    if (!weekFixSuggestion) return;
+    const {
+      nodeId,
+      label,
+      startWeek,
+      endWeek,
+      suggestedSourceId,
+      suggestedSourceLabel,
+      suggestedStage,
+    } = weekFixSuggestion;
+
+    const updatedNodes = nodes.map((n) =>
+      n.id === nodeId
+        ? {
+            ...n,
+            data: {
+              ...n.data,
+              startWeek,
+              endWeek,
+              stage: suggestedStage || n.data?.stage || '개발',
+              hasError: false,
+              errorMessage: null,
+            },
+          }
+        : n
+    );
+
+    let updatedEdges = edges;
+    if (
+      suggestedSourceId &&
+      suggestedSourceId !== nodeId &&
+      !edges.some((e) => e.source === suggestedSourceId && e.target === nodeId)
+    ) {
+      updatedEdges = addEdge(
+        {
+          id: `e-ai-${suggestedSourceId}-${nodeId}`,
+          source: suggestedSourceId,
+          target: nodeId,
+          type: 'smoothstep',
+        },
+        edges
+      );
+    }
+
+    setNodes(updatedNodes);
+    setEdges(updatedEdges);
+    setWeekFixSuggestion(null);
+    setStatus(
+      suggestedSourceLabel
+        ? `✨ [${label}] 작업을 ${startWeek}~${endWeek}주차로 배치하고 [${suggestedSourceLabel}]와 자동 연결했습니다.`
+        : `✨ [${label}] 작업 기간을 AI 추천 주차(${startWeek}~${endWeek}주차)로 보정했습니다.`
+    );
+    await runWbsValidation(updatedNodes, updatedEdges);
+  };
+
   useEffect(() => {
     let isMounted = true;
 
-    async function initNewProjectGraph() {
-      localStorage.removeItem(WBS_STORAGE_KEY);
+    async function initOrRestoreGraph() {
+      if (initialGraph) {
+        isRestoredRef.current = true;
+        setStatus(`[${project.idea}] 캔버스를 불러왔습니다 (${initialGraph.nodes.length}개 노드).`);
+        await runWbsValidation(initialGraph.nodes, initialGraph.edges || []);
+        return;
+      }
 
       try {
         const res = await generateWbs({
@@ -229,7 +641,8 @@ function CanvasContent({ project }) {
         if (graph?.nodes?.length > 0) {
           setNodes(graph.nodes);
           setEdges(graph.edges || []);
-          setStatus(`Gemini AI로 [${project.idea}] 1~${project.durationWeeks}주차 거시적 WBS 뼈대를 생성했습니다.`);
+          isRestoredRef.current = true;
+          setStatus(`AI로 [${project.idea}] 1~${project.durationWeeks}주차 거시적 WBS 뼈대를 생성했습니다.`);
           fitAfterLayout();
           await runWbsValidation(graph.nodes, graph.edges || []);
           return;
@@ -239,13 +652,24 @@ function CanvasContent({ project }) {
       }
 
       if (isMounted) {
+        isRestoredRef.current = true;
         setStatus('기본 WBS 템플릿이 로드되었습니다. 기존 저장본을 보려면 [불러오기]를 눌러주세요.');
       }
     }
 
-    initNewProjectGraph();
+    initOrRestoreGraph();
     return () => { isMounted = false; };
-  }, [project, setNodes, setEdges, fitAfterLayout, runWbsValidation]);
+  }, [initialGraph, project, setNodes, setEdges, fitAfterLayout, runWbsValidation]);
+
+  useEffect(() => {
+    if (!isRestoredRef.current || !nodes || nodes.length === 0) return;
+    try {
+      const payload = { version: 2, projectMeta: project, nodes, edges, viewport };
+      localStorage.setItem(WBS_STORAGE_KEY, JSON.stringify(payload));
+    } catch (err) {
+      console.warn('자동 캐시 백업 실패:', err);
+    }
+  }, [nodes, edges, viewport, project]);
 
   const arrange = () => {
     const ids = new Set(nodes.filter(node => node.selected).map(node => node.id));
@@ -262,33 +686,14 @@ function CanvasContent({ project }) {
     } catch { setStatus('선택 배치에 실패했습니다. 오류 확인이 필요합니다.'); }
   };
 
-  const exportLayoutData = () => {
-    const payload = {
-      nodes: getNodes().map(node => ({ id: node.id, type: node.type, position: node.position, measured: node.measured, width: node.width, height: node.height, data: node.data })),
-      edges: getEdges().map(edge => ({ id: edge.id, source: edge.source, target: edge.target, sourceHandle: edge.sourceHandle, targetHandle: edge.targetHandle })),
-      viewport: getViewport(),
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'canvas-layout.json';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatus('현재 노드와 연결 데이터를 내보냈습니다. 배치는 변경하지 않았습니다.');
-  };
-
   const arrangeAll = () => {
     const current = getNodes();
     if (current.length < 2) { setStatus('정돈할 노드가 2개 이상 필요합니다.'); return; }
     layoutUndoRef.current = new Map(current.map(n => [n.id, { ...n.position }]));
-    const ids = new Set(current.map(n => n.id));
-    const result = tidyPositions(current, ids);
+    const result = arrangeByWeekColumns(current);
     setNodes(result);
     fitAfterLayout();
-    setStatus('현재 배치의 좌우·상하 순서를 기준으로 줄과 간격을 정돈했습니다. 배치 되돌리기로 취소할 수 있습니다.');
+    setStatus('각 노드의 시작 주차(startWeek)를 기준으로 주차별 세로 열에 정돈했습니다.');
   };
 
   const undoLayout = () => {
@@ -301,10 +706,8 @@ function CanvasContent({ project }) {
   };
 
   const editingNode = nodes.find((n) => n.id === editingId);
-  const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data.endWeek || 1));
 
-  // 1. 캔버스 노드 단일 클릭 이벤트: 관문 노드는 3지선다 모달 호출, 일반 노드는 사이드패널 오픈
-  const handleNodeClick = useCallback(async (event, node) => {
+  const openNodeBySingleClick = useCallback(async (node) => {
     if (node.type === 'gate' || node.data?.isMilestone) {
       setSelectedGateNode(node);
       setStatus(`[${node.data?.label}] 관문 노드의 3지선다 대안을 AI로 탐색 중입니다...`);
@@ -335,11 +738,23 @@ function CanvasContent({ project }) {
       return;
     }
 
-    setSelectedSideNode(node);
+    setSelectedSideNodeId(node.id);
     setIsSidePanelOpen(true);
   }, [project, decisionHistory]);
 
-  // 2. 3지선다 옵션 채택(Accept) 시 신규 하위 노드와 엣지를 동적으로 확장하는 상태 전이 핸들러
+  const handleNodeClick = useCallback((event, node) => {
+    clearTimeout(clickTimerRef.current);
+    clickTimerRef.current = setTimeout(() => {
+      openNodeBySingleClick(node);
+    }, 180);
+  }, [openNodeBySingleClick]);
+
+  const handleNodeDoubleClick = useCallback((_, node) => {
+    clearTimeout(clickTimerRef.current);
+    setIsSidePanelOpen(false);
+    setEditingId(node.id);
+  }, []);
+
   const handleSelectOption = useCallback(async (chosenOption) => {
     if (!selectedGateNode) return;
 
@@ -389,20 +804,16 @@ function CanvasContent({ project }) {
     setSelectedGateNode(null);
     setStatus(`[${chosenOption.title}] 방식을 채택하여 하위 작업이 캔버스에 확장되었습니다.`);
 
-    await runWbsValidation(updatedNodes, updatedEdges);
+    await runWbsValidation(updatedNodes, updatedEdges, newNodeId);
   }, [selectedGateNode, nodes, edges, setNodes, setEdges, runWbsValidation]);
 
-  const handleNodeDoubleClick = useCallback((_, node) => {
-    setEditingId(node.id);
-  }, []);
-
-  const addNode = useCallback((type) => {
+  const addNode = useCallback(async (type) => {
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const position = screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, { snapToGrid: false });
     const id = `wbs-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
     
-    const node = { 
+    const node = placeNewNode({ 
       id, 
       type, 
       position, 
@@ -420,15 +831,19 @@ function CanvasContent({ project }) {
         tools: [],
         checklist: []
       } 
-    };
+    }, getNodes());
 
-    setNodes((list) => [...list.map((n) => ({ ...n, selected: false })), node]);
+    const nextNodes = [...getNodes().map((n) => ({ ...n, selected: false })), node];
+    const currentEdges = getEdges();
+
+    setNodes(nextNodes);
     setEdges((list) => list.map((e) => ({ ...e, selected: false })));
     setEditingId(null);
-    setStatus('새 노드를 빈자리에 추가했습니다. 정돈할 노드를 선택하고 선택 노드 정렬을 누르세요.');
-  }, [screenToFlowPosition, setNodes, setEdges]);
+    setStatus('새 노드를 추가하고 AI 사전 배치 분석을 실행 중입니다...');
 
-  // 두 노드를 연결할 때 즉시 작업 순서 역전 및 순환 루프 검증 실행
+    await runWbsValidation(nextNodes, currentEdges, id);
+  }, [screenToFlowPosition, getNodes, getEdges, setNodes, setEdges, runWbsValidation]);
+
   const connect = useCallback(async (connection) => {
     if (!connection.source || !connection.target || connection.source === connection.target) return;
     const updatedEdges = addEdge({ ...connection, type: 'smoothstep' }, edges);
@@ -482,18 +897,18 @@ function CanvasContent({ project }) {
     finally { deletingRef.current = false; }
   };
 
-  // 3. 백엔드 경량 로컬 JSON 파일로 WBS 저장 (/api/storage/save)
   const save = async () => {
     try {
       const payload = {
         version: 2,
+        projectMeta: project,
         nodes: getNodes(),
         edges: getEdges(),
         viewport: getViewport(),
       };
       
       const clean = validateWbs(payload);
-      localStorage.setItem(WBS_STORAGE_KEY, JSON.stringify({ version: 2, ...clean }));
+      localStorage.setItem(WBS_STORAGE_KEY, JSON.stringify({ version: 2, projectMeta: project, ...clean }));
 
       const targetProjectId = project?.id || 'my_wbs_project';
       const response = await fetch('http://localhost:8000/api/storage/save', {
@@ -513,7 +928,6 @@ function CanvasContent({ project }) {
     }
   };
 
-  // 4. 백엔드 경량 로컬 JSON 파일에서 WBS 복원 (/api/storage/project/{id})
   const load = async () => {
     try {
       const targetProjectId = project?.id || 'my_wbs_project';
@@ -551,11 +965,98 @@ function CanvasContent({ project }) {
     }
   };
 
+  const syncGitHubStatus = async (e, overrideToken, overrideRepo) => {
+    if (e) e.preventDefault();
+    const cleanToken = (overrideToken ?? ghToken).trim();
+    const cleanRepo = (overrideRepo ?? ghRepoFull)
+      .trim()
+      .replace('https://github.com/', '')
+      .replace(/\.git$/, '');
+
+    if (!cleanToken || !cleanRepo.includes('/')) {
+      setIsSyncModalOpen(true);
+      setStatus('GitHub 토큰과 저장소(owner/repo)를 정확히 입력해 주세요.');
+      return;
+    }
+
+    const [owner, repo] = cleanRepo.split('/').filter(Boolean);
+    localStorage.setItem('tt_gh_token', cleanToken);
+    localStorage.setItem('tt_gh_repo', `${owner}/${repo}`);
+    setGhToken(cleanToken);
+    setGhRepoFull(`${owner}/${repo}`);
+
+    setIsSyncing(true);
+    setStatus('GitHub 저장소에서 이슈 상태를 동기화하는 중입니다...');
+    try {
+      const res = await fetch('http://localhost:8000/api/github/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: cleanToken, owner, repo }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || 'GitHub 동기화 요청 실패');
+      }
+      const data = await res.json();
+      const issueList = data.issues || [];
+
+      let updatedCount = 0;
+      setNodes((prev) =>
+        prev.map((n) => {
+          const matched = issueList.find(
+            (iss) =>
+              (n.data?.githubIssueNumber && iss.issue_number === n.data.githubIssueNumber) ||
+              iss.title.includes(n.data?.label)
+          );
+          if (!matched) return n;
+
+          const nextStatus =
+            matched.state === 'closed'
+              ? '완료'
+              : matched.assignee
+              ? '진행'
+              : n.data?.status || '대기';
+          updatedCount += 1;
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              status: nextStatus,
+              assignee: matched.assignee || n.data?.assignee || '미정',
+              githubIssueNumber: matched.issue_number,
+              githubIssueUrl: matched.html_url,
+            },
+          };
+        })
+      );
+      setIsSyncModalOpen(false);
+      setStatus(`GitHub 동기화 완료! 총 ${updatedCount}개 작업의 진행 상태를 반영했습니다.`);
+    } catch (err) {
+      console.error(err);
+      setStatus(`GitHub 상태 동기화 실패: ${err.message}`);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleClickSync = () => {
+    const savedToken = localStorage.getItem('tt_gh_token') || ghToken;
+    const savedRepo = localStorage.getItem('tt_gh_repo') || ghRepoFull;
+    if (savedToken.trim() && savedRepo.includes('/')) {
+      syncGitHubStatus(null, savedToken, savedRepo);
+    } else {
+      setIsSyncModalOpen(true);
+    }
+  };
+
   return (
     <main ref={canvasRef} className="canvas-shell" aria-label="WBS 편집 캔버스">
+      <WeekSwimlanes totalWeeks={maxWeek} />
+
       <ReactFlow 
-        nodes={nodes} 
-        edges={edges} 
+        style={{ position: 'relative', zIndex: 2, background: 'transparent' }}
+        nodes={displayNodes} 
+        edges={displayEdges} 
         nodeTypes={nodeTypes} 
         nodeOrigin={nodeOrigin} 
         viewport={viewport} 
@@ -592,19 +1093,156 @@ function CanvasContent({ project }) {
       </div>
       
       <div className="canvas-actions" role="group" aria-label="WBS 편집 도구">
+        <button type="button" className="canvas-action-button" onClick={onGoHome}>← 목록</button>
         <button type="button" className="canvas-add-button" onClick={() => addNode('task')}>+ 작업</button>
         <button type="button" className="canvas-action-button canvas-action-button--gate" onClick={() => addNode('gate')}>+ Gate</button>
+        <button type="button" className="canvas-action-button" onClick={arrange}>선택 정렬</button>
+        <button type="button" className="canvas-action-button" onClick={arrangeAll}>전체 정돈</button>
+        <button type="button" className="canvas-action-button" onClick={undoLayout}>배치 되돌리기</button>
+        <button type="button" className="canvas-action-button canvas-action-button--danger" onClick={removeSelectedEdges}>연결선 삭제</button>
         <button type="button" className="canvas-action-button canvas-action-button--danger" onClick={removeSelected}>선택 삭제</button>
         <button type="button" className="canvas-action-button" onClick={save}>저장</button>
         <button type="button" className="canvas-action-button" onClick={load}>불러오기</button>
+        <button type="button" className="canvas-action-button" onClick={handleClickSync} disabled={isSyncing}>
+          {isSyncing ? '동기화 중...' : 'GitHub 동기화'}
+        </button>
+        <button type="button" className="canvas-add-button" onClick={() => setIsExportModalOpen(true)}>GitHub 이슈 발행</button>
       </div>
 
-      <div className="canvas-status" role="status" aria-live="polite">{status}</div>
+      {/* 필터·검색 바 */}
+      <div
+        role="region"
+        aria-label="WBS 필터 및 검색"
+        style={{
+          position: 'fixed',
+          top: 62,
+          right: 20,
+          zIndex: 25,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          padding: '6px 10px',
+          borderRadius: 10,
+          backgroundColor: 'rgba(255, 255, 255, 0.94)',
+          boxShadow: '0 4px 14px rgba(15, 23, 42, 0.08)',
+          border: '1px solid #e2e8f0',
+          fontSize: 12,
+        }}
+      >
+        <input
+          type="search"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="작업·단계·담당자 검색"
+          aria-label="작업 검색"
+          style={{
+            width: 150,
+            padding: '4px 8px',
+            borderRadius: 6,
+            border: '1px solid #cbd5e1',
+            fontSize: 12,
+          }}
+        />
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          aria-label="상태 필터"
+          style={{
+            padding: '4px 6px',
+            borderRadius: 6,
+            border: '1px solid #cbd5e1',
+            fontSize: 12,
+            backgroundColor: '#ffffff',
+          }}
+        >
+          <option value="전체">상태: 전체</option>
+          <option value="대기">대기</option>
+          <option value="진행">진행</option>
+          <option value="완료">완료</option>
+        </select>
+        <select
+          value={weekFilter}
+          onChange={(e) => setWeekFilter(e.target.value)}
+          aria-label="주차 필터"
+          style={{
+            padding: '4px 6px',
+            borderRadius: 6,
+            border: '1px solid #cbd5e1',
+            fontSize: 12,
+            backgroundColor: '#ffffff',
+          }}
+        >
+          <option value="전체">주차: 전체</option>
+          {Array.from({ length: maxWeek }, (_, idx) => idx + 1).map((w) => (
+            <option key={w} value={w}>{w}주차</option>
+          ))}
+        </select>
+        {hasActiveFilter && (
+          <>
+            <span style={{ color: '#2563eb', fontWeight: 700, padding: '0 2px' }}>
+              {matchedNodeIds?.size ?? 0}개 일치
+            </span>
+            <button
+              type="button"
+              onClick={resetFilters}
+              style={{
+                padding: '4px 8px',
+                borderRadius: 6,
+                border: '1px solid #cbd5e1',
+                backgroundColor: '#f8fafc',
+                color: '#334155',
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              초기화
+            </button>
+          </>
+        )}
+      </div>
+
+      {status && (
+        <div
+          className="canvas-status"
+          role="status"
+          aria-live="polite"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            pointerEvents: 'auto',
+            zIndex: 30,
+          }}
+        >
+          <span>{status}</span>
+          {weekFixSuggestion && (
+            <button
+              type="button"
+              onClick={applyRecommendedWeeks}
+              style={{
+                padding: '5px 11px',
+                borderRadius: 6,
+                border: 'none',
+                backgroundColor: '#2563eb',
+                color: '#ffffff',
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {weekFixSuggestion.suggestedSourceLabel
+                ? `✨ AI 추천 적용 (${weekFixSuggestion.startWeek}~${weekFixSuggestion.endWeek}주 · 자동 연결)`
+                : `✨ AI 추천 주차 적용 (${weekFixSuggestion.startWeek}~${weekFixSuggestion.endWeek}주)`}
+            </button>
+          )}
+        </div>
+      )}
       <div className="canvas-help">관문 클릭: 3지선다 확장 · 일반 클릭: 가이드 패널 · 더블클릭: 정보 수정 · Delete: 삭제</div>
       
       <CanvasToolbar />
 
-      {/* 1. 노드 더블클릭 시 열리는 NodeEditor */}
       {editingNode && (
         <NodeEditor 
           key={editingNode.id} 
@@ -614,36 +1252,179 @@ function CanvasContent({ project }) {
           onApply={async (id, data) => { 
             const updatedNodes = nodes.map((n) => n.id === id ? { ...n, data } : n);
             setNodes(updatedNodes); 
-            if (selectedSideNode?.id === id) {
-              setSelectedSideNode(prev => ({ ...prev, data }));
-            }
             setEditingId(null); 
             setStatus('WBS 정보를 적용했습니다.'); 
-            await runWbsValidation(updatedNodes, edges);
+            await runWbsValidation(updatedNodes, edges, id);
           }} 
         />
       )}
 
-      {/* 2. 일반 노드 클릭 시 열리는 실무 가이드 SidePanel */}
       <SidePanel
         node={selectedSideNode}
         isOpen={isSidePanelOpen}
         onClose={() => setIsSidePanelOpen(false)}
       />
 
-      {/* 3. 관문 노드 클릭 시 열리는 3지선다 BranchModal */}
       <BranchModal
         isOpen={isBranchModalOpen}
         onClose={() => setIsBranchModalOpen(false)}
         branchData={branchData}
         onAccept={handleSelectOption}
       />
+
+      <GitHubExportModal
+        isOpen={isExportModalOpen}
+        onClose={() => setIsExportModalOpen(false)}
+        nodes={nodes}
+        onSuccess={(res, authInfo) => {
+          if (authInfo?.token) setGhToken(authInfo.token);
+          if (authInfo?.repo) setGhRepoFull(authInfo.repo);
+
+          if (Array.isArray(res.created_items) && res.created_items.length > 0) {
+            setNodes((prev) =>
+              prev.map((n) => {
+                const found = res.created_items.find(
+                  (item) => item.node_id === n.id || item.title === n.data?.label
+                );
+                if (!found) return n;
+                return {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    githubIssueNumber: found.issue_number,
+                    githubIssueUrl: found.issue_url,
+                    githubBranchName: found.branch_name,
+                  },
+                };
+              })
+            );
+          }
+          setStatus(`GitHub에 총 ${res.total_created}개의 이슈가 발행되었습니다!`);
+        }}
+      />
+
+      {isSyncModalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.45)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 120,
+          }}
+        >
+          <form
+            onSubmit={syncGitHubStatus}
+            style={{
+              width: 380,
+              backgroundColor: '#ffffff',
+              borderRadius: 12,
+              padding: '20px 22px',
+              boxShadow: '0 12px 32px rgba(15, 23, 42, 0.2)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              fontFamily: 'system-ui, -apple-system, sans-serif',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong style={{ fontSize: 16, color: '#0f172a' }}>GitHub 이슈 상태 동기화</strong>
+              <button
+                type="button"
+                onClick={() => setIsSyncModalOpen(false)}
+                style={{ background: 'none', border: 'none', fontSize: 18, cursor: 'pointer', color: '#64748b' }}
+              >
+                ×
+              </button>
+            </div>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, fontWeight: 600, color: '#334155' }}>
+              Personal Access Token (PAT)
+              <input
+                type="password"
+                required
+                value={ghToken}
+                onChange={(e) => setGhToken(e.target.value)}
+                placeholder="ghp_xxxxxxxxxxxx"
+                style={{ padding: '8px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, fontWeight: 600, color: '#334155' }}>
+              대상 저장소 (owner/repo)
+              <input
+                type="text"
+                required
+                value={ghRepoFull}
+                onChange={(e) => setGhRepoFull(e.target.value)}
+                placeholder="예: TripleS-Team/TaskTree"
+                style={{ padding: '8px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+              />
+            </label>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="canvas-action-button"
+                onClick={() => setIsSyncModalOpen(false)}
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                className="canvas-add-button"
+                disabled={isSyncing}
+              >
+                {isSyncing ? '동기화 중...' : '상태 불러오기'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </main>
   );
 }
 
 export default function Canvas() {
-  const [project, setProject] = useState(null);
-  if (!project) return <ProjectInitModal onComplete={setProject} />;
-  return <ReactFlowProvider><CanvasContent project={project} /></ReactFlowProvider>;
+  const [project, setProject] = useState(() => {
+    try {
+      const raw = localStorage.getItem(PROJECT_META_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const handleCreateNewProject = (newProject) => {
+    localStorage.removeItem(WBS_STORAGE_KEY);
+    localStorage.setItem(PROJECT_META_KEY, JSON.stringify(newProject));
+    setProject(newProject);
+  };
+
+  const handleLoadSavedProject = (loadedProjectMeta, wbsData) => {
+    const projectWithData = { ...loadedProjectMeta, _initialGraph: wbsData };
+    localStorage.setItem(PROJECT_META_KEY, JSON.stringify(loadedProjectMeta));
+    localStorage.setItem(WBS_STORAGE_KEY, JSON.stringify(wbsData));
+    setProject(projectWithData);
+  };
+
+  const handleGoHome = () => {
+    localStorage.removeItem(PROJECT_META_KEY);
+    localStorage.removeItem(WBS_STORAGE_KEY);
+    setProject(null);
+  };
+
+  if (!project) {
+    return (
+      <ProjectInitModal
+        onComplete={handleCreateNewProject}
+        onLoadSavedProject={handleLoadSavedProject}
+      />
+    );
+  }
+
+  return (
+    <ReactFlowProvider>
+      <CanvasContent project={project} onGoHome={handleGoHome} />
+    </ReactFlowProvider>
+  );
 }

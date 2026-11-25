@@ -22,12 +22,14 @@ from ai.schemas import (
 # 💡 윤수호 역할: 경량 로컬 JSON 저장소 서비스 및 WBS 검증 엔진 모듈 임포트
 from app.business.services.storage_service import StorageService
 from app.core.validator import validate_wbs_graph
+from ai.github_client import create_github_issues, sync_github_issues_status
 
 app = FastAPI(
-    title="POCO Workflow Engine",
+    title= "TaskTree Workflow Engine",
     description="사용자 정의 프로젝트 기반 WBS 시각화, 로컬 JSON 영속성 및 GitHub 연동 엔진",
     version="1.0.0",
 )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,6 +63,12 @@ class WbsValidateRequest(BaseModel):
     nodes: List[Dict[str, Any]] = Field(..., description="검증할 WBS 노드 목록")
     edges: List[Dict[str, Any]] = Field(..., description="검증할 WBS 연결선 목록")
 
+class AiNodeCheckRequest(BaseModel):
+    project_idea: str = Field(default="소프트웨어 개발 프로젝트", description="프로젝트 주제")
+    total_weeks: int = Field(default=8, description="전체 개발 기간(주)")
+    target_node: Dict[str, Any] = Field(..., description="새로 추가되거나 수정된 검토 대상 노드")
+    existing_nodes: List[Dict[str, Any]] = Field(default_factory=list, description="기존 캔버스 노드 목록")
+    edges: List[Dict[str, Any]] = Field(default_factory=list, description="현재 연결선 목록")
 
 @app.get("/")
 def read_root():
@@ -147,16 +155,31 @@ async def list_all_projects():
 async def delete_project(project_id: str):
     """지정한 프로젝트 JSON 파일을 로컬에서 삭제"""
     try:
-        success = StorageService.delete_project(project_id)
-        if not success:
-            raise HTTPException(status_code=404, detail="삭제할 프로젝트 파일을 찾을 수 없습니다.")
-        return {
-            "status": "success",
-            "message": f"'{project_id}' 프로젝트 파일이 정상적으로 삭제되었습니다."
-        }
+        # 1. StorageService 내부에 정의된 실제 저장 디렉터리 속성 탐색
+        for attr in ("PROJECTS_DIR", "projects_dir", "DATA_DIR", "base_dir"):
+            dir_val = getattr(StorageService, attr, None)
+            if dir_val:
+                p = Path(dir_val) / f"{project_id}.json"
+                if p.exists():
+                    p.unlink()
+                    return {
+                        "status": "success",
+                        "message": f"'{project_id}' 프로젝트 파일이 정상적으로 삭제되었습니다.",
+                    }
+
+        # 2. backend 하위 폴더 전체에서 {project_id}.json 파일 직접 검색 후 삭제
+        for found in BASE_DIR.rglob(f"{project_id}.json"):
+            found.unlink()
+            return {
+                "status": "success",
+                "message": f"'{project_id}' 프로젝트 파일이 정상적으로 삭제되었습니다.",
+            }
+
+        raise HTTPException(status_code=404, detail="삭제할 프로젝트 파일을 찾을 수 없습니다.")
+    except HTTPException:
+        raise
     except Exception as e:
-        if isinstance(e, HTTPException):
-            raise e
+        print(f"[Storage Delete Error] {project_id}: {e}")
         raise HTTPException(status_code=500, detail=f"파일 삭제 실패: {str(e)}")
 
 @app.get("/api/storage/guide/{topic}")
@@ -181,6 +204,21 @@ def validate_wbs_endpoint(req: WbsValidateRequest):
         raise HTTPException(status_code=500, detail=f"WBS 검증 실패: {str(e)}")
 
 
+@app.post("/api/wbs/ai-check-node")
+async def ai_check_node_endpoint(req: AiNodeCheckRequest):
+    """신규/수정된 노드가 기존 WBS 일정과 개발 단계 흐름에 맞는지 AI로 판별"""
+    try:
+        from ai.node_checker import check_node_schedule_fit
+        return await check_node_schedule_fit(
+            project_idea=req.project_idea,
+            total_weeks=req.total_weeks,
+            target_node=req.target_node,
+            existing_nodes=req.existing_nodes,
+            edges=req.edges,
+        )
+    except Exception as e:
+        print(f"[AI Check Node API Error]: {e}")
+        raise HTTPException(status_code=500, detail=f"AI 일정 적합성 검증 실패: {str(e)}")
 # ==========================================
 # 5단계: GitHub Issues 일괄 자동 등록 API
 # ==========================================
@@ -205,3 +243,20 @@ async def export_issues_to_github(req: GitHubExportRequest):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+
+class GitHubSyncRequest(BaseModel):
+    token: str
+    owner: str
+    repo: str
+
+
+@app.post("/api/github/sync")
+async def api_sync_github_issues(req: GitHubSyncRequest):
+    """GitHub 이슈의 Open/Closed 및 담당자 상태를 조회하여 WBS 캔버스와 동기화"""
+    try:
+        issues = await sync_github_issues_status(req.token, req.owner, req.repo)
+        return {"status": "success", "issues": issues}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"GitHub 동기화 중 오류: {str(e)}")
