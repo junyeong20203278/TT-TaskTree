@@ -23,7 +23,14 @@ import BranchModal from '../BranchModal';
 import GitHubExportModal from './GitHubExportModal';
 
 import { makeInitialWbs, readWbs, validateWbs, WBS_STORAGE_KEY, DEFAULT_VIEWPORT } from './wbsData';
-import { generateWbs, fetchBranchOptions, validateWbsGraphApi, injectErrorFlagsToNodes } from '../../api/wbsApi'; 
+import {
+  generateWbs,
+  fetchBranchOptions,
+  validateWbsGraphApi,
+  injectErrorFlagsToNodes,
+  checkNodeScheduleWithAi,
+  applyAiNodeCheckResult,
+} from '../../api/wbsApi';
 import { transformWbsToGraph } from '../../utils/parser';
 
 const PROJECT_META_KEY = 'tt_wbs_project_meta_v2';
@@ -32,6 +39,15 @@ const nodeOrigin = [0.5, 0.5];
 const snapGrid = [20, 20];
 const WEEK_COLUMN_WIDTH = 300;
 const WEEK_COLUMN_START_X = -150;
+const DEFAULT_NODE_LABELS = new Set(['새 작업', '새 검토 지점']);
+
+function hasMeaningfulNodeData(node) {
+  if (!node?.data) return false;
+  if (node.data.isDraft) return false;
+  const label = String(node.data.label || '').trim();
+  if (!label || DEFAULT_NODE_LABELS.has(label)) return false;
+  return true;
+}
 
 function nodeSize(node) {
   const fallback = node.type === 'gate' ? { width: 210, height: 210 } : { width: 220, height: 170 };
@@ -186,78 +202,6 @@ function WeekSwimlanes({ totalWeeks }) {
   );
 }
 
-function computePreConnectSuggestion(targetNode, allNodes, allEdges, maxDurationWeeks) {
-  if (!targetNode || allNodes.length <= 1) return null;
-
-  const others = allNodes.filter((n) => n.id !== targetNode.id);
-  const label = (targetNode.data?.label || '').toLowerCase();
-  const stage = (targetNode.data?.stage || '').toLowerCase();
-
-  const keywords = [
-    { keys: ['기획', '요구', '설계', '와이어', '명세'], weightStage: 'planning' },
-    { keys: ['db', '데이터베이스', '스키마', '백엔드', 'api', '서버', '인증'], weightStage: 'backend' },
-    { keys: ['ui', '화면', '프론트', '컴포넌트', '레이아웃', '디자인', '페이지'], weightStage: 'frontend' },
-    { keys: ['테스트', 'qa', '버그', '배포', 'ci', 'cd', '운영', '시연'], weightStage: 'devops' },
-  ];
-
-  const matchedRule = keywords.find((rule) =>
-    rule.keys.some((k) => label.includes(k) || stage.includes(k))
-  );
-
-  let bestPrevNode = null;
-  let bestScore = -1;
-
-  for (const candidate of others) {
-    if (candidate.type === 'gate' && (candidate.data?.startWeek || 1) >= maxDurationWeeks) continue;
-
-    const cLabel = (candidate.data?.label || '').toLowerCase();
-    const cStage = (candidate.data?.stage || '').toLowerCase();
-    let score = 0;
-
-    if (matchedRule) {
-      if (cStage.includes(matchedRule.weightStage)) score += 5;
-      if (matchedRule.keys.some((k) => cLabel.includes(k))) score += 4;
-    }
-    if (stage && stage !== '미정' && cStage === stage) score += 3;
-
-    const cEnd = Number(candidate.data?.endWeek ?? 1);
-    if (score > bestScore || (score === bestScore && bestPrevNode && cEnd < Number(bestPrevNode.data?.endWeek ?? 1))) {
-      bestScore = score;
-      bestPrevNode = candidate;
-    }
-  }
-
-  if (!bestPrevNode) {
-    const sorted = [...others].sort((a, b) => Number(a.data?.endWeek ?? 1) - Number(b.data?.endWeek ?? 1));
-    bestPrevNode = sorted[Math.min(1, sorted.length - 1)];
-  }
-
-  const prevEndWeek = Number(bestPrevNode?.data?.endWeek ?? 1);
-  const currentDuration = Math.max(
-    0,
-    Number(targetNode.data?.endWeek ?? 1) - Number(targetNode.data?.startWeek ?? 1)
-  );
-
-  const recStart = Math.min(maxDurationWeeks, Math.max(1, prevEndWeek + (prevEndWeek === 1 ? 1 : 0)));
-  const recEnd = Math.min(maxDurationWeeks, recStart + currentDuration);
-
-  const alreadyConnected = allEdges.some(
-    (e) => e.source === bestPrevNode.id && e.target === targetNode.id
-  );
-
-  return {
-    nodeId: targetNode.id,
-    label: targetNode.data?.label || '새 작업',
-    startWeek: recStart,
-    endWeek: recEnd,
-    suggestedSourceId: alreadyConnected ? null : bestPrevNode.id,
-    suggestedSourceLabel: alreadyConnected ? null : (bestPrevNode.data?.label || bestPrevNode.id),
-    suggestedStage: bestPrevNode.data?.stage && bestPrevNode.data.stage !== '미정'
-      ? bestPrevNode.data.stage
-      : targetNode.data?.stage,
-  };
-}
-
 function CanvasToolbar() {
   const { zoomIn, zoomOut, fitView, getViewport, setViewport } = useReactFlow();
   const { zoom } = useViewport();
@@ -285,7 +229,8 @@ function NodeEditor({ node, maxWeek, onApply, onClose }) {
       stage: draft.stage.trim(), 
       assignee: draft.assignee.trim(), 
       startWeek: Number(draft.startWeek), 
-      endWeek: Number(draft.endWeek) 
+      endWeek: Number(draft.endWeek),
+      isDraft: false,
     };
     if (!data.label || !data.stage || !data.assignee || !Number.isInteger(data.startWeek) || !Number.isInteger(data.endWeek) || data.startWeek < 1 || data.endWeek < data.startWeek || data.endWeek > maxWeek) {
       setError(`필수 정보를 입력하고 기간을 1~${maxWeek}주 범위로 지정해 주세요.`); 
@@ -373,7 +318,7 @@ function CanvasContent({ project, onGoHome }) {
   const [ghRepoFull, setGhRepoFull] = useState(() => localStorage.getItem('tt_gh_repo') || '');
   const [isSyncing, setIsSyncing] = useState(false);
 
-  const [weekFixSuggestion, setWeekFixSuggestion] = useState(null);
+  const [connectSuggestion, setConnectSuggestion] = useState(null);
 
   const canvasRef = useRef(null);
   const deletingRef = useRef(false);
@@ -391,13 +336,13 @@ function CanvasContent({ project, onGoHome }) {
 
   useEffect(() => {
     if (!status) return;
-    if (weekFixSuggestion || status.startsWith('⚠️')) return;
+    if (connectSuggestion || status.startsWith('⚠️') || status.includes('노드 검증중')) return;
 
     const timer = setTimeout(() => {
       setStatus('');
     }, 3500);
     return () => clearTimeout(timer);
-  }, [status, weekFixSuggestion]);
+  }, [status, connectSuggestion]);
 
   const selectedSideNode = nodes.find((n) => n.id === selectedSideNodeId) || null;
   const maxWeek = Math.max(project.durationWeeks, ...nodes.map((n) => n.data?.endWeek || 1));
@@ -473,7 +418,37 @@ function CanvasContent({ project, onGoHome }) {
     fitTimerRef.current = setTimeout(() => fitView({ padding: 0.22, maxZoom: 1, duration: 300 }), 100);
   }, [fitView]);
 
-  const runWbsValidation = useCallback(async (currentNodes, currentEdges, focusNodeId = null) => {
+  const findBestPredecessor = useCallback((targetNode, allNodes, allEdges) => {
+    const candidates = allNodes.filter((n) => n.id !== targetNode.id);
+    if (candidates.length === 0) return null;
+
+    const targetStart = Number(targetNode.data?.startWeek ?? targetNode.data?.start_week ?? 1);
+    const label = String(targetNode.data?.label || '').toLowerCase();
+
+    const isLateTask = ['보고', '배포', '출시', '테스트', '검증', '정리', '발표'].some((k) =>
+      label.includes(k)
+    );
+
+    const unconnected = candidates.filter(
+      (n) => !allEdges.some((e) => e.source === n.id && e.target === targetNode.id)
+    );
+    const pool = unconnected.length > 0 ? unconnected : candidates;
+
+    const sorted = [...pool].sort((a, b) => {
+      const aEnd = Number(a.data?.endWeek ?? a.data?.end_week ?? 1);
+      const bEnd = Number(b.data?.endWeek ?? b.data?.end_week ?? 1);
+      if (isLateTask) {
+        return bEnd - aEnd;
+      }
+      const aDiff = Math.abs(aEnd - targetStart);
+      const bDiff = Math.abs(bEnd - targetStart);
+      return aDiff - bDiff || aEnd - bEnd;
+    });
+
+    return sorted[0] || null;
+  }, []);
+
+  const runWbsValidation = useCallback(async (currentNodes, currentEdges, { updateStatusMessage = true } = {}) => {
     try {
       const normalizedNodes = currentNodes.map((n) => ({
         ...n,
@@ -486,136 +461,50 @@ function CanvasContent({ project, onGoHome }) {
 
       const result = await validateWbsGraphApi(normalizedNodes, currentEdges);
       const flaggedNodes = injectErrorFlagsToNodes(currentNodes, result);
+      setNodes(flaggedNodes);
 
-      const connectedIds = new Set();
-      currentEdges.forEach((e) => {
-        connectedIds.add(e.source);
-        connectedIds.add(e.target);
-      });
-      const isolatedNodes = currentNodes.length > 1
-        ? currentNodes.filter((n) => !connectedIds.has(n.id))
-        : [];
-
-      if (!result.is_valid) {
-        const firstErr = result.error_details?.[0] || {};
-        const firstMsg = firstErr.message || '작업 순서 또는 순환 오류가 감지되었습니다.';
-
-        const targetId = firstErr.target_node_id || firstErr.node_id || firstErr.target;
-        const targetNode = currentNodes.find((n) => n.id === targetId);
-        const incomingEdges = currentEdges.filter((e) => e.target === targetId);
-        const maxPrevEnd = incomingEdges.reduce((maxW, edge) => {
-          const srcNode = currentNodes.find((n) => n.id === edge.source);
-          return Math.max(maxW, Number(srcNode?.data?.endWeek ?? 1));
-        }, 1);
-
-        const duration = targetNode
-          ? Math.max(0, Number(targetNode.data?.endWeek ?? 1) - Number(targetNode.data?.startWeek ?? 1))
-          : 0;
-        const recStart = Number(firstErr.recommended_start_week ?? firstErr.suggested_start_week ?? maxPrevEnd);
-        const recEnd = Number(firstErr.recommended_end_week ?? firstErr.suggested_end_week ?? (recStart + duration));
-
-        if (targetNode) {
-          setWeekFixSuggestion({
-            nodeId: targetNode.id,
-            label: targetNode.data?.label || targetNode.id,
-            startWeek: recStart,
-            endWeek: recEnd,
-            suggestedSourceId: null,
-            suggestedSourceLabel: null,
-          });
+      if (updateStatusMessage) {
+        if (!result.is_valid) {
+          const firstErr = result.error_details?.[0] || {};
+          const firstMsg = firstErr.message || '작업 순서 또는 순환 오류가 감지되었습니다.';
+          setStatus(`⚠️ 오류 감지: ${firstMsg}`);
         } else {
-          setWeekFixSuggestion(null);
+          setStatus('✅ WBS 작업 순서 및 의존성 검증 완료 (이상 없음)');
         }
-
-        setNodes(flaggedNodes);
-        setStatus(`⚠️ 오류 감지: ${firstMsg}`);
-      } else if (isolatedNodes.length > 0) {
-        const targetIso =
-          (focusNodeId && isolatedNodes.find((n) => n.id === focusNodeId)) ||
-          isolatedNodes[isolatedNodes.length - 1];
-
-        const preSuggestion = computePreConnectSuggestion(
-          targetIso,
-          currentNodes,
-          currentEdges,
-          project.durationWeeks || 8
-        );
-
-        setWeekFixSuggestion(preSuggestion);
-        setNodes(flaggedNodes);
-
-        if (preSuggestion?.suggestedSourceLabel) {
-          setStatus(
-            `💡 AI 사전 분석: [${preSuggestion.label}] 작업은 ${preSuggestion.startWeek}~${preSuggestion.endWeek}주차 및 [${preSuggestion.suggestedSourceLabel}] 후속 연결을 권장합니다.`
-          );
-        } else {
-          setStatus(`💡 AI 사전 분석: [${targetIso.data?.label}] 노드를 기존 흐름과 연결해 주세요.`);
-        }
-      } else {
-        setWeekFixSuggestion(null);
-        setNodes(flaggedNodes);
-        setStatus('✅ WBS 작업 순서 및 의존성 검증 완료 (이상 없음)');
       }
+
+      return { result, flaggedNodes };
     } catch (err) {
       console.error('검증 엔진 호출 실패:', err);
+      return null;
     }
-  }, [setNodes, project.durationWeeks]);
+  }, [setNodes]);
 
-  const applyRecommendedWeeks = async () => {
-    if (!weekFixSuggestion) return;
-    const {
-      nodeId,
-      label,
-      startWeek,
-      endWeek,
-      suggestedSourceId,
-      suggestedSourceLabel,
-      suggestedStage,
-    } = weekFixSuggestion;
+  const handleQuickConnect = useCallback(async () => {
+    if (!connectSuggestion) return;
+    const { targetNodeId, targetLabel, sourceNodeId, sourceLabel } = connectSuggestion;
 
-    const updatedNodes = nodes.map((n) =>
-      n.id === nodeId
-        ? {
-            ...n,
-            data: {
-              ...n.data,
-              startWeek,
-              endWeek,
-              stage: suggestedStage || n.data?.stage || '개발',
-              hasError: false,
-              errorMessage: null,
-            },
-          }
-        : n
+    const alreadyExists = edges.some(
+      (e) => e.source === sourceNodeId && e.target === targetNodeId
     );
+    const nextEdges = alreadyExists
+      ? edges
+      : addEdge(
+          {
+            id: `e-quick-${sourceNodeId}-${targetNodeId}-${Date.now()}`,
+            source: sourceNodeId,
+            target: targetNodeId,
+            type: 'smoothstep',
+          },
+          edges
+        );
 
-    let updatedEdges = edges;
-    if (
-      suggestedSourceId &&
-      suggestedSourceId !== nodeId &&
-      !edges.some((e) => e.source === suggestedSourceId && e.target === nodeId)
-    ) {
-      updatedEdges = addEdge(
-        {
-          id: `e-ai-${suggestedSourceId}-${nodeId}`,
-          source: suggestedSourceId,
-          target: nodeId,
-          type: 'smoothstep',
-        },
-        edges
-      );
-    }
-
-    setNodes(updatedNodes);
-    setEdges(updatedEdges);
-    setWeekFixSuggestion(null);
-    setStatus(
-      suggestedSourceLabel
-        ? `✨ [${label}] 작업을 ${startWeek}~${endWeek}주차로 배치하고 [${suggestedSourceLabel}]와 자동 연결했습니다.`
-        : `✨ [${label}] 작업 기간을 AI 추천 주차(${startWeek}~${endWeek}주차)로 보정했습니다.`
-    );
-    await runWbsValidation(updatedNodes, updatedEdges);
-  };
+    setEdges(nextEdges);
+    setConnectSuggestion(null);
+    setStatus('노드 검증중...');
+    await runWbsValidation(nodes, nextEdges, { updateStatusMessage: true });
+    setStatus(`🔗 [${sourceLabel}]와 [${targetLabel}] 노드를 연결했습니다.`);
+  }, [connectSuggestion, edges, nodes, setEdges, runWbsValidation]);
 
   useEffect(() => {
     let isMounted = true;
@@ -781,6 +670,7 @@ function CanvasContent({ project, onGoHome }) {
         assignee: '담당자 미정',
         status: '대기',
         isMilestone: false,
+        isDraft: false,
       },
     };
 
@@ -804,14 +694,15 @@ function CanvasContent({ project, onGoHome }) {
     setSelectedGateNode(null);
     setStatus(`[${chosenOption.title}] 방식을 채택하여 하위 작업이 캔버스에 확장되었습니다.`);
 
-    await runWbsValidation(updatedNodes, updatedEdges, newNodeId);
+    await runWbsValidation(updatedNodes, updatedEdges);
   }, [selectedGateNode, nodes, edges, setNodes, setEdges, runWbsValidation]);
 
-  const addNode = useCallback(async (type) => {
+  const addNode = useCallback((type) => {
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const position = screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }, { snapToGrid: false });
     const id = `wbs-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+    const defaultLabel = type === 'gate' ? '새 검토 지점' : '새 작업';
     
     const node = placeNewNode({ 
       id, 
@@ -820,13 +711,14 @@ function CanvasContent({ project, onGoHome }) {
       selected: true, 
       data: { 
         id,
-        label: type === 'gate' ? '새 검토 지점' : '새 작업', 
+        label: defaultLabel, 
         stage: '미정', 
         assignee: '미정', 
         startWeek: 1, 
         endWeek: 1, 
         status: '대기',
         isMilestone: type === 'gate',
+        isDraft: true,
         description: '사용자가 직접 추가한 작업입니다.',
         tools: [],
         checklist: []
@@ -834,20 +726,19 @@ function CanvasContent({ project, onGoHome }) {
     }, getNodes());
 
     const nextNodes = [...getNodes().map((n) => ({ ...n, selected: false })), node];
-    const currentEdges = getEdges();
 
     setNodes(nextNodes);
     setEdges((list) => list.map((e) => ({ ...e, selected: false })));
     setEditingId(null);
-    setStatus('새 노드를 추가하고 AI 사전 배치 분석을 실행 중입니다...');
-
-    await runWbsValidation(nextNodes, currentEdges, id);
-  }, [screenToFlowPosition, getNodes, getEdges, setNodes, setEdges, runWbsValidation]);
+    setConnectSuggestion(null);
+    setStatus('새 작업 초안이 추가되었습니다. 더블클릭해 작업명과 주차를 입력한 뒤 [정보 적용]을 눌러주세요.');
+  }, [screenToFlowPosition, getNodes, setNodes, setEdges]);
 
   const connect = useCallback(async (connection) => {
     if (!connection.source || !connection.target || connection.source === connection.target) return;
     const updatedEdges = addEdge({ ...connection, type: 'smoothstep' }, edges);
     setEdges(updatedEdges);
+    setConnectSuggestion(null);
     setStatus('선후 관계 연결을 처리하고 작업 순서를 검증했습니다.');
     await runWbsValidation(nodes, updatedEdges);
   }, [nodes, edges, setEdges, runWbsValidation]);
@@ -1095,7 +986,6 @@ function CanvasContent({ project, onGoHome }) {
       <div className="canvas-actions" role="group" aria-label="WBS 편집 도구">
         <button type="button" className="canvas-action-button" onClick={onGoHome}>← 목록</button>
         <button type="button" className="canvas-add-button" onClick={() => addNode('task')}>+ 작업</button>
-        <button type="button" className="canvas-action-button canvas-action-button--gate" onClick={() => addNode('gate')}>+ Gate</button>
         <button type="button" className="canvas-action-button" onClick={arrange}>선택 정렬</button>
         <button type="button" className="canvas-action-button" onClick={arrangeAll}>전체 정돈</button>
         <button type="button" className="canvas-action-button" onClick={undoLayout}>배치 되돌리기</button>
@@ -1216,10 +1106,10 @@ function CanvasContent({ project, onGoHome }) {
           }}
         >
           <span>{status}</span>
-          {weekFixSuggestion && (
+          {connectSuggestion && (
             <button
               type="button"
-              onClick={applyRecommendedWeeks}
+              onClick={handleQuickConnect}
               style={{
                 padding: '5px 11px',
                 borderRadius: 6,
@@ -1232,9 +1122,7 @@ function CanvasContent({ project, onGoHome }) {
                 whiteSpace: 'nowrap',
               }}
             >
-              {weekFixSuggestion.suggestedSourceLabel
-                ? `✨ AI 추천 적용 (${weekFixSuggestion.startWeek}~${weekFixSuggestion.endWeek}주 · 자동 연결)`
-                : `✨ AI 추천 주차 적용 (${weekFixSuggestion.startWeek}~${weekFixSuggestion.endWeek}주)`}
+              🔗 [{connectSuggestion.sourceLabel}]와 바로 연결
             </button>
           )}
         </div>
@@ -1250,11 +1138,88 @@ function CanvasContent({ project, onGoHome }) {
           maxWeek={maxWeek} 
           onClose={() => setEditingId(null)} 
           onApply={async (id, data) => { 
-            const updatedNodes = nodes.map((n) => n.id === id ? { ...n, data } : n);
-            setNodes(updatedNodes); 
-            setEditingId(null); 
-            setStatus('WBS 정보를 적용했습니다.'); 
-            await runWbsValidation(updatedNodes, edges, id);
+            const baseNodes = nodes.map((n) =>
+              n.id === id
+                ? {
+                    ...n,
+                    data: {
+                      ...data,
+                      hasError: false,
+                      errorType: null,
+                      errorMessage: null,
+                    },
+                    style: {
+                      ...n.style,
+                      border: '1px solid #CBD5E1',
+                      backgroundColor: '#FFFFFF',
+                    },
+                  }
+                : n
+            );
+            setNodes(baseNodes);
+            setEditingId(null);
+
+            const editedNode = baseNodes.find((n) => n.id === id);
+            if (!editedNode || !hasMeaningfulNodeData(editedNode)) {
+              setConnectSuggestion(null);
+              setStatus('WBS 정보를 적용했습니다.');
+              return;
+            }
+
+            setConnectSuggestion(null);
+            setStatus('노드 검증중...');
+            const ruleResult = await runWbsValidation(baseNodes, edges, { updateStatusMessage: false });
+            const nodesAfterRule = ruleResult?.flaggedNodes || baseNodes;
+            const ruleInvalid = ruleResult?.result && ruleResult.result.is_valid === false;
+            const ruleMsg =
+              ruleResult?.result?.error_details?.[0]?.message ||
+              '작업 순서 또는 순환 오류가 감지되었습니다.';
+
+            let aiInvalid = false;
+            let aiMsg = '';
+
+            try {
+              const aiRes = await checkNodeScheduleWithAi({
+                projectIdea: project.idea,
+                totalWeeks: maxWeek,
+                targetNode: editedNode,
+                existingNodes: nodesAfterRule,
+                edges,
+              });
+
+              if (!aiRes.is_fit) {
+                aiInvalid = true;
+                aiMsg = aiRes.message;
+                setNodes((prev) => applyAiNodeCheckResult(prev, id, aiRes));
+              }
+            } catch (err) {
+              console.error('AI 노드 검토 실패:', err);
+            }
+
+            const hasIncomingEdge = edges.some((e) => e.target === id);
+            if (!hasIncomingEdge) {
+              const prevNode = findBestPredecessor(editedNode, nodesAfterRule, edges);
+              if (prevNode) {
+                setConnectSuggestion({
+                  targetNodeId: id,
+                  targetLabel: editedNode.data?.label || id,
+                  sourceNodeId: prevNode.id,
+                  sourceLabel: prevNode.data?.label || prevNode.id,
+                });
+              } else {
+                setConnectSuggestion(null);
+              }
+            } else {
+              setConnectSuggestion(null);
+            }
+
+            if (aiInvalid) {
+              setStatus(`⚠️ AI 검증 경고: ${aiMsg}`);
+            } else if (ruleInvalid) {
+              setStatus(`⚠️ 오류 감지: ${ruleMsg}`);
+            } else {
+              setStatus('✅ 노드 검증이 완료되었습니다.');
+            }
           }} 
         />
       )}

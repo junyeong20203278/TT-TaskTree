@@ -1,7 +1,16 @@
 import json
+import os
+from pathlib import Path
 from typing import List, Dict, Any
+
+from dotenv import load_dotenv
+from google import genai
 from pydantic import BaseModel, Field
+
 from ai.llm_client import LLMClient
+
+# backend/.env 파일을 명시적으로 로드
+load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env", override=False)
 
 
 class AiNodeCheckOutput(BaseModel):
@@ -11,8 +20,15 @@ class AiNodeCheckOutput(BaseModel):
     recommended_end_week: int = Field(description="권장 종료 주차")
 
 
-# 존재하는 최신 모델 ID를 명시하여 NOT_FOUND 방지
-llm_client = LLMClient(model_id="gemini-2.5-flash", temperature=0.2)
+api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+if not api_key:
+    raise RuntimeError("GEMINI_API_KEY 또는 GOOGLE_API_KEY가 환경변수에 설정되지 않았습니다.")
+
+gemini_client = genai.Client(api_key=api_key)
+llm_client = LLMClient(
+    gemini_client=gemini_client,
+    temperature=0.2,
+)
 
 
 async def check_node_schedule_fit(
@@ -22,7 +38,7 @@ async def check_node_schedule_fit(
     existing_nodes: List[Dict[str, Any]],
     edges: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """신규/수정 노드의 일정 및 개발 단계 적합성을 Gemini AI로 판별"""
+    """신규/수정 노드의 일정·단계 적합성 및 더미/테스트성 입력 여부를 Gemini AI로 판별"""
     prompt = f"""
 당신은 소프트웨어 프로젝트 관리(WBS) 전문가입니다.
 - 프로젝트 주제: {project_idea} (총 {total_weeks}주)
@@ -30,8 +46,9 @@ async def check_node_schedule_fit(
 - 작업 간 선후 연결(edges): {json.dumps(edges, ensure_ascii=False)}
 - 검토 대상 신규/수정 노드: {json.dumps(target_node, ensure_ascii=False)}
 
-검토 대상 노드의 작업명(label)과 주차(start_week ~ end_week)가 전체 개발 단계(기획 -> 설계 -> 개발 -> 테스트 -> 배포) 및 선후 관계에 논리적으로 맞는지 판단하세요.
-예: 8주 프로젝트의 1주차에 '최종 배포'나 '출시'가 있으면 반드시 is_fit=false로 판단하세요.
+다음 두 가지를 기준으로 검토 대상 노드의 작업명(label)과 주차(start_week ~ end_week)를 판별하세요:
+1. 작업명에 '더미', '테스트', '임시', 'asdf', '123' 등 실제 개발 작업이 아닌 더미/임시 데이터가 들어갔는지 확인합니다.
+2. 전체 개발 단계(기획 -> 설계 -> 개발 -> 테스트 -> 배포) 및 선후 관계·주차에 논리적으로 맞는지 확인합니다. (예: 8주 프로젝트의 1주차에 '최종 배포'나 '출시'가 있으면 반드시 is_fit=false)
 """
     try:
         res: AiNodeCheckOutput = await llm_client.invoke(
