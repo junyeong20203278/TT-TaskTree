@@ -1,4 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+
+const CATEGORY_SORT_RANK = {
+  common: 0,
+  frontend: 1,
+  backend: 2,
+  devops: 3,
+};
+
+function sortNodesForGitHubExport(nodes = []) {
+  if (!Array.isArray(nodes)) return [];
+  return [...nodes].sort((a, b) => {
+    const startA = Number(a.data?.startWeek ?? a.data?.start_week ?? a.data?.week ?? 1);
+    const startB = Number(b.data?.startWeek ?? b.data?.start_week ?? b.data?.week ?? 1);
+    if (startA !== startB) return startA - startB;
+
+    const endA = Number(a.data?.endWeek ?? a.data?.end_week ?? startA);
+    const endB = Number(b.data?.endWeek ?? b.data?.end_week ?? startB);
+    if (endA !== endB) return endA - endB;
+
+    const catA = String(a.data?.category || a.data?.stage || '').toLowerCase();
+    const catB = String(b.data?.category || b.data?.stage || '').toLowerCase();
+    const rankA = CATEGORY_SORT_RANK[catA] ?? 9;
+    const rankB = CATEGORY_SORT_RANK[catB] ?? 9;
+    if (rankA !== rankB) return rankA - rankB;
+
+    return String(a.data?.label || '').localeCompare(String(b.data?.label || ''), 'ko');
+  });
+}
 
 export default function GitHubExportModal({ isOpen, onClose, nodes, onSuccess }) {
   const [repoUrl, setRepoUrl] = useState(() => localStorage.getItem('tt_gh_repo') || '');
@@ -6,6 +34,8 @@ export default function GitHubExportModal({ isOpen, onClose, nodes, onSuccess })
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
+
+  const sortedNodes = useMemo(() => sortNodesForGitHubExport(nodes), [nodes]);
 
   useEffect(() => {
     if (isOpen) {
@@ -43,10 +73,10 @@ export default function GitHubExportModal({ isOpen, onClose, nodes, onSuccess })
       github_token: cleanToken,
       repo_owner: parts[0],
       repo_name: parts[1],
-      nodes: nodes.map((n, idx) => ({
+      nodes: sortedNodes.map((n, idx) => ({
         id: String(n.id || `node-${idx + 1}`),
         title: String(n.data?.label || '새 작업'),
-        week: Number(n.data?.startWeek ?? 1),
+        week: Number(n.data?.startWeek ?? n.data?.start_week ?? n.data?.week ?? 1),
         category: String(n.data?.category || n.data?.stage || 'common').toLowerCase(),
         description: String(n.data?.description || ''),
         tools: Array.isArray(n.data?.tools) ? n.data.tools : [],
@@ -128,7 +158,7 @@ export default function GitHubExportModal({ isOpen, onClose, nodes, onSuccess })
         </div>
 
         <p style={{ fontSize: '13px', color: '#475569', margin: '0 0 18px 0', lineHeight: 1.5 }}>
-          현재 캔버스의 <strong>총 {nodes.length}개 작업 노드</strong>를 주차별·역할별 라벨과 체크리스트가 포함된 GitHub Issue로 한 번에 등록합니다.
+          현재 캔버스의 <strong>총 {sortedNodes.length}개 작업 노드</strong>를 주차순·역할별 라벨과 체크리스트가 포함된 GitHub Issue로 한 번에 등록합니다.
         </p>
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -227,7 +257,7 @@ export default function GitHubExportModal({ isOpen, onClose, nodes, onSuccess })
                 cursor: loading ? 'not-allowed' : 'pointer',
               }}
             >
-              {loading ? '이슈 발행 중...' : `${nodes.length}개 이슈 일괄 발행`}
+              {loading ? '이슈 발행 중...' : `${sortedNodes.length}개 이슈 일괄 발행`}
             </button>
           </div>
         </form>

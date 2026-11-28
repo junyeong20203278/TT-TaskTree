@@ -36,6 +36,22 @@ def make_branch_name(issue_number: int, title: str, category: str = "feat") -> s
     return f"{prefix}/issue-{issue_number}-{slug[:28]}"
 
 
+def parse_issue_checklist(body: str) -> List[dict]:
+    """GitHub Issue 본문(body)에서 '- [ ] ' / '- [x] ' 체크리스트 항목 추출"""
+    if not body:
+        return []
+    items: List[dict] = []
+    pattern = re.compile(r"^\s*[-*]\s+\[([xX ])\]\s+(.+?)\s*$")
+    for line in body.splitlines():
+        m = pattern.match(line)
+        if m:
+            is_checked = m.group(1).lower() == "x"
+            text = m.group(2).strip()
+            if text:
+                items.append({"text": text, "completed": is_checked})
+    return items
+
+
 async def ensure_weekly_milestones(
     client: httpx.AsyncClient,
     headers: dict,
@@ -95,11 +111,9 @@ async def create_github_issues(
         elif check_res.status_code == 401:
             raise ValueError("GitHub 토큰 인증 실패 (401 Unauthorized). 올바른 토큰을 입력하세요.")
 
-        # 1. 주차별 Milestone 자동 생성/조회
         weeks = [int(n.week or 1) for n in nodes]
         milestone_map = await ensure_weekly_milestones(client, headers, clean_owner, clean_repo, weeks)
 
-        # 2. 이슈 생성 및 마일스톤 연결
         issues_url = f"https://api.github.com/repos/{clean_owner}/{clean_repo}/issues"
         created_urls: List[str] = []
         created_items: List[GitHubCreatedItem] = []
@@ -162,7 +176,7 @@ async def create_github_issues(
 
 
 async def sync_github_issues_status(token: str, owner: str, repo: str) -> List[dict]:
-    """GitHub 저장소의 모든 이슈(open/closed) 상태를 조회하여 WBS 노드와 동기화할 데이터 반환"""
+    """GitHub 저장소의 모든 이슈(open/closed) 상태 및 본문 체크리스트를 조회하여 반환"""
     clean_token = token.strip()
     clean_owner, clean_repo = parse_repo_info(owner, repo)
 
@@ -184,6 +198,8 @@ async def sync_github_issues_status(token: str, owner: str, repo: str) -> List[d
             if "pull_request" in item:
                 continue
             assignee_obj = item.get("assignee")
+            body_text = item.get("body") or ""
+            checklist_items = parse_issue_checklist(body_text)
             synced.append(
                 {
                     "issue_number": item.get("number"),
@@ -191,6 +207,92 @@ async def sync_github_issues_status(token: str, owner: str, repo: str) -> List[d
                     "state": item.get("state", "open"),  # "open" | "closed"
                     "html_url": item.get("html_url", ""),
                     "assignee": assignee_obj.get("login") if assignee_obj else None,
+                    "checklist_items": checklist_items,
+                    "checklist": [c["text"] for c in checklist_items],
                 }
             )
         return synced
+from pydantic import BaseModel
+
+class GitHubChecklistSyncRequest(BaseModel):
+    token: str
+    owner: str
+    repo: str
+    issue_number: int
+    checklist: List[str]
+    checklist_checked: List[bool]
+
+
+def _replace_checklist_in_body(body: str, checklist: List[str], checklist_checked: List[bool]) -> str:
+    """기존 GitHub Issue 본문에서 체크리스트 부분만 최신 상태로 교체"""
+    formatted_lines = [
+        f"- [{'x' if idx < len(checklist_checked) and checklist_checked[idx] else ' '}] {str(item).strip()}"
+        for idx, item in enumerate(checklist)
+        if str(item).strip()
+    ]
+    new_block = "\n".join(formatted_lines)
+
+    lines = (body or "").splitlines()
+    chk_pattern = re.compile(r"^\s*[-*]\s+\[([xX ])\]\s+.+$")
+    header_pattern = re.compile(r"^\s*#+\s*.*체크리스트.*$")
+
+    if not formatted_lines:
+        # 체크리스트가 비어 있으면 기존 체크리스트 줄만 제거
+        filtered = [ln for ln in lines if not chk_pattern.match(ln)]
+        return "\n".join(filtered).strip()
+
+    chk_indices = [i for i, ln in enumerate(lines) if chk_pattern.match(ln)]
+    if chk_indices:
+        start_idx = chk_indices[0]
+        end_idx = chk_indices[-1] + 1
+        updated_lines = lines[:start_idx] + [new_block] + lines[end_idx:]
+        return "\n".join(updated_lines)
+
+    # 기존에 체크리스트 라인이 없던 이슈라면 헤더 아래 또는 본문 끝에 추가
+    for idx, ln in enumerate(lines):
+        if header_pattern.match(ln):
+            updated_lines = lines[: idx + 1] + [new_block] + lines[idx + 1 :]
+            return "\n".join(updated_lines)
+
+    base = (body or "").rstrip()
+    addition = f"### ✅ 체크리스트\n{new_block}"
+    return f"{base}\n\n{addition}" if base else addition
+
+
+async def sync_checklist_to_github_issue(
+    token: str,
+    owner: str,
+    repo: str,
+    issue_number: int,
+    checklist: List[str],
+    checklist_checked: List[bool],
+) -> dict:
+    """캔버스/사이드패널 체크리스트 변경 사항을 GitHub Issue 본문에 반영"""
+    clean_token = token.strip()
+    clean_owner, clean_repo = parse_repo_info(owner, repo)
+
+    headers = {
+        "Authorization": f"Bearer {clean_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "TT-TaskTree-App",
+    }
+
+    issue_url = f"https://api.github.com/repos/{clean_owner}/{clean_repo}/issues/{int(issue_number)}"
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        get_res = await client.get(issue_url, headers=headers)
+        if get_res.status_code != 200:
+            raise ValueError(f"GitHub 이슈 조회 실패 ({get_res.status_code})")
+
+        current_body = get_res.json().get("body") or ""
+        updated_body = _replace_checklist_in_body(current_body, checklist, checklist_checked)
+
+        patch_res = await client.patch(issue_url, headers=headers, json={"body": updated_body})
+        if patch_res.status_code != 200:
+            raise ValueError(f"GitHub 이슈 본문 업데이트 실패 ({patch_res.status_code})")
+
+        return {
+            "issue_number": int(issue_number),
+            "html_url": patch_res.json().get("html_url", ""),
+            "updated": True,
+        }

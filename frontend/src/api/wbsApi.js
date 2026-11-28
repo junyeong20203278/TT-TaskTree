@@ -108,21 +108,18 @@ export async function loadGuideTemplate(topic) {
   return await response.json();
 }
 
-// frontend/src/api/wbsApi.js 에 추가
-
-
 /**
- * 백엔드 WBS 작업순서·순환루프 검증 API 호출
+ * 6. 백엔드 WBS 작업순서·순환루프 검증 API 호출
  */
 export async function validateWbsGraphApi(nodes, edges) {
   const response = await fetch(`${API_BASE_URL}/api/wbs/validate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ nodes, edges }),
   });
 
   if (!response.ok) {
-    throw new Error("WBS 검증 API 호출 실패");
+    throw new Error('WBS 검증 API 호출 실패');
   }
   return await response.json(); // { is_valid, error_node_ids, error_details }
 }
@@ -148,11 +145,12 @@ export function injectErrorFlagsToNodes(nodes, validationResult) {
         errorMessage: hasError ? errorInfo.message : null,
       },
       style: hasError
-        ? { ...node.style, border: "2px solid #EF4444", backgroundColor: "#FEF2F2" }
-        : { ...node.style, border: "1px solid #CBD5E1", backgroundColor: "#FFFFFF" },
+        ? { ...node.style, border: '2px solid #EF4444', backgroundColor: '#FEF2F2' }
+        : { ...node.style, border: '1px solid #CBD5E1', backgroundColor: '#FFFFFF' },
     };
   });
 }
+
 /**
  * 7. AI 기반 신규·수정 노드 일정 및 개발 단계 적합성 판별 API 호출
  */
@@ -227,8 +225,51 @@ export function applyAiNodeCheckResult(nodes, targetNodeId, aiResult) {
     };
   });
 }
+
 /**
- * 9. 확정된 WBS 노드를 GitHub Issues로 일괄 발행
+ * 9. 신규·수정 노드용 사이드패널 가이드(description, tools, checklist) AI 생성
+ */
+export async function fetchNodeGuideWithAi({
+  projectIdea,
+  totalWeeks,
+  targetNode,
+  existingNodes = [],
+}) {
+  const response = await fetch(`${API_BASE_URL}/api/node/guide`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      project_idea: projectIdea || '소프트웨어 개발 프로젝트',
+      total_weeks: Number(totalWeeks || 8),
+      target_node: {
+        id: targetNode.id,
+        label: targetNode.data?.label || '',
+        stage: targetNode.data?.stage || '개발',
+        start_week: Number(targetNode.data?.startWeek ?? 1),
+        end_week: Number(targetNode.data?.endWeek ?? 1),
+      },
+      existing_nodes: existingNodes.map((n) => ({
+        id: n.id,
+        label: n.data?.label || '',
+        stage: n.data?.stage || '개발',
+        start_week: Number(n.data?.startWeek ?? 1),
+        end_week: Number(n.data?.endWeek ?? 1),
+      })),
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '사이드패널 가이드 생성에 실패했습니다.');
+  }
+
+  return await response.json(); // { description, tools, checklist }
+}
+
+/**
+ * 10. 확정된 WBS 노드를 GitHub Issues로 일괄 발행
  */
 export async function exportWbsToGitHub({ token, owner, repo, nodes }) {
   const formattedNodes = nodes.map((n) => ({

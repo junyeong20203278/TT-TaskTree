@@ -24,6 +24,13 @@ from app.business.services.storage_service import StorageService
 from app.core.validator import validate_wbs_graph
 from ai.github_client import create_github_issues, sync_github_issues_status
 
+from ai.github_client import (
+    create_github_issues,
+    sync_github_issues_status,
+    GitHubChecklistSyncRequest,
+    sync_checklist_to_github_issue,
+)
+
 app = FastAPI(
     title= "TaskTree Workflow Engine",
     description="사용자 정의 프로젝트 기반 WBS 시각화, 로컬 JSON 영속성 및 GitHub 연동 엔진",
@@ -260,3 +267,40 @@ async def api_sync_github_issues(req: GitHubSyncRequest):
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"GitHub 동기화 중 오류: {str(e)}")
+
+from pydantic import BaseModel, Field
+from typing import List, Dict, Any, Optional
+
+class NodeGuideRequest(BaseModel):
+    project_idea: str = Field(default="소프트웨어 프로젝트")
+    total_weeks: int = Field(default=8)
+    target_node: Dict[str, Any]
+    existing_nodes: Optional[List[Dict[str, Any]]] = None
+
+@app.post("/api/node/guide")
+async def create_node_guide(req: NodeGuideRequest):
+    from ai.node_guide import generate_node_guide
+    return await generate_node_guide(
+        project_idea=req.project_idea,
+        total_weeks=req.total_weeks,
+        target_node=req.target_node,
+        existing_nodes=req.existing_nodes or [],
+    )
+
+@app.post("/api/github/sync-checklist")
+async def api_sync_github_checklist(req: GitHubChecklistSyncRequest):
+    """사이드패널 체크리스트 변경 사항을 GitHub Issue 본문에 반영"""
+    try:
+        result = await sync_checklist_to_github_issue(
+            token=req.token,
+            owner=req.owner,
+            repo=req.repo,
+            issue_number=req.issue_number,
+            checklist=req.checklist,
+            checklist_checked=req.checklist_checked,
+        )
+        return {"status": "success", **result}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"GitHub 체크리스트 동기화 오류: {str(e)}")

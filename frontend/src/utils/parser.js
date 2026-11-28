@@ -2,7 +2,13 @@
  * 백엔드 WBS 응답(JSON) -> 주차별 컬럼 정렬 React Flow Graph (Nodes & Edges) 변환
  */
 export function transformWbsToGraph(wbsData) {
-  if (!wbsData || !wbsData.nodes || !Array.isArray(wbsData.nodes)) {
+  const sourceNodes = Array.isArray(wbsData?.nodes)
+    ? wbsData.nodes
+    : Array.isArray(wbsData?.data?.nodes)
+    ? wbsData.data.nodes
+    : null;
+
+  if (!sourceNodes) {
     return { nodes: [], edges: [] };
   }
 
@@ -21,7 +27,7 @@ export function transformWbsToGraph(wbsData) {
 
   // 주차별로 그룹화한 뒤 역할 순서대로 정렬
   const groupedByWeek = new Map();
-  wbsData.nodes.forEach((task) => {
+  sourceNodes.forEach((task) => {
     const week = Number(task.week || 1);
     if (!groupedByWeek.has(week)) groupedByWeek.set(week, []);
     groupedByWeek.get(week).push(task);
@@ -66,7 +72,7 @@ export function transformWbsToGraph(wbsData) {
 
   // 2. React Flow 엣지 생성 (연하고 깔끔한 베지어 곡선)
   const edges = [];
-  wbsData.nodes.forEach((task) => {
+  sourceNodes.forEach((task) => {
     if (task.dependencies && Array.isArray(task.dependencies)) {
       task.dependencies.forEach((depId) => {
         edges.push({

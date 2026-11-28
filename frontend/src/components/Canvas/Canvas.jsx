@@ -30,6 +30,7 @@ import {
   injectErrorFlagsToNodes,
   checkNodeScheduleWithAi,
   applyAiNodeCheckResult,
+  fetchNodeGuideWithAi,
 } from '../../api/wbsApi';
 import { transformWbsToGraph } from '../../utils/parser';
 
@@ -40,6 +41,11 @@ const snapGrid = [20, 20];
 const WEEK_COLUMN_WIDTH = 300;
 const WEEK_COLUMN_START_X = -150;
 const DEFAULT_NODE_LABELS = new Set(['새 작업', '새 검토 지점']);
+
+function getWeekColumnCenterX(week) {
+  const safeWeek = Math.max(1, Number(week) || 1);
+  return WEEK_COLUMN_START_X + (safeWeek - 1) * WEEK_COLUMN_WIDTH + WEEK_COLUMN_WIDTH / 2;
+}
 
 function hasMeaningfulNodeData(node) {
   if (!node?.data) return false;
@@ -117,7 +123,7 @@ function arrangeByWeekColumns(nodes) {
 
   const nextMap = new Map();
   for (const [week, group] of byWeek.entries()) {
-    const colCenterX = WEEK_COLUMN_START_X + (week - 1) * WEEK_COLUMN_WIDTH + WEEK_COLUMN_WIDTH / 2;
+    const colCenterX = getWeekColumnCenterX(week);
     const sorted = [...group].sort((a, b) => (a.position?.y ?? 0) - (b.position?.y ?? 0) || a.id.localeCompare(b.id));
     let currentY = 60;
     sorted.forEach((n, idx) => {
@@ -218,18 +224,26 @@ function CanvasToolbar() {
 }
 
 function NodeEditor({ node, maxWeek, onApply, onClose }) {
-  const [draft, setDraft] = useState({ ...node.data });
+  const [draft, setDraft] = useState({
+    ...node.data,
+    startWeek: node.data?.startWeek ?? node.data?.start_week ?? 1,
+    endWeek: node.data?.endWeek ?? node.data?.end_week ?? node.data?.startWeek ?? 1,
+  });
   const [error, setError] = useState('');
   const update = (key, value) => setDraft((d) => ({ ...d, [key]: value }));
   const submit = (event) => {
     event.preventDefault();
+    const startWeek = Number(draft.startWeek);
+    const endWeek = Number(draft.endWeek);
     const data = { 
       ...draft, 
       label: draft.label.trim(), 
       stage: draft.stage.trim(), 
       assignee: draft.assignee.trim(), 
-      startWeek: Number(draft.startWeek), 
-      endWeek: Number(draft.endWeek),
+      startWeek, 
+      endWeek,
+      start_week: startWeek,
+      end_week: endWeek,
       isDraft: false,
     };
     if (!data.label || !data.stage || !data.assignee || !Number.isInteger(data.startWeek) || !Number.isInteger(data.endWeek) || data.startWeek < 1 || data.endWeek < data.startWeek || data.endWeek > maxWeek) {
@@ -297,7 +311,6 @@ function CanvasContent({ project, onGoHome }) {
       : `[${project.idea}] 주제로 AI WBS 뼈대를 생성하는 중입니다...`
   );
 
-  // 필터·검색 상태
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('전체');
   const [weekFilter, setWeekFilter] = useState('전체');
@@ -418,11 +431,13 @@ function CanvasContent({ project, onGoHome }) {
     fitTimerRef.current = setTimeout(() => fitView({ padding: 0.22, maxZoom: 1, duration: 300 }), 100);
   }, [fitView]);
 
-  const findBestPredecessor = useCallback((targetNode, allNodes, allEdges) => {
+  const findBestPredecessor = useCallback((targetNode, allNodes, allEdges, preferredStartWeek = null) => {
     const candidates = allNodes.filter((n) => n.id !== targetNode.id);
     if (candidates.length === 0) return null;
 
-    const targetStart = Number(targetNode.data?.startWeek ?? targetNode.data?.start_week ?? 1);
+    const targetStart = Number(
+      preferredStartWeek ?? targetNode.data?.startWeek ?? targetNode.data?.start_week ?? 1
+    );
     const label = String(targetNode.data?.label || '').toLowerCase();
 
     const isLateTask = ['보고', '배포', '출시', '테스트', '검증', '정리', '발표'].some((k) =>
@@ -482,14 +497,51 @@ function CanvasContent({ project, onGoHome }) {
 
   const handleQuickConnect = useCallback(async () => {
     if (!connectSuggestion) return;
-    const { targetNodeId, targetLabel, sourceNodeId, sourceLabel } = connectSuggestion;
+    const {
+      targetNodeId,
+      targetLabel,
+      sourceNodeId,
+      sourceLabel,
+      recommendedStartWeek,
+      recommendedEndWeek,
+    } = connectSuggestion;
 
-    const alreadyExists = edges.some(
-      (e) => e.source === sourceNodeId && e.target === targetNodeId
-    );
-    const nextEdges = alreadyExists
-      ? edges
-      : addEdge(
+    const nextNodes = nodes.map((n) => {
+      if (n.id !== targetNodeId) return n;
+      const nextStart = recommendedStartWeek ?? Number(n.data?.startWeek ?? 1);
+      const nextEnd = Math.max(nextStart, recommendedEndWeek ?? Number(n.data?.endWeek ?? nextStart));
+      const colCenterX = getWeekColumnCenterX(nextStart);
+
+      return {
+        ...n,
+        position: recommendedStartWeek
+          ? { ...n.position, x: colCenterX }
+          : n.position,
+        data: {
+          ...n.data,
+          startWeek: nextStart,
+          endWeek: nextEnd,
+          start_week: nextStart,
+          end_week: nextEnd,
+          hasError: false,
+          errorType: null,
+          errorMessage: null,
+        },
+        style: {
+          ...n.style,
+          border: '1px solid #CBD5E1',
+          backgroundColor: '#FFFFFF',
+        },
+      };
+    });
+
+    let nextEdges = edges;
+    if (sourceNodeId) {
+      const alreadyExists = edges.some(
+        (e) => e.source === sourceNodeId && e.target === targetNodeId
+      );
+      if (!alreadyExists) {
+        nextEdges = addEdge(
           {
             id: `e-quick-${sourceNodeId}-${targetNodeId}-${Date.now()}`,
             source: sourceNodeId,
@@ -498,13 +550,26 @@ function CanvasContent({ project, onGoHome }) {
           },
           edges
         );
+      }
+    }
 
+    setNodes(nextNodes);
     setEdges(nextEdges);
     setConnectSuggestion(null);
     setStatus('노드 검증중...');
-    await runWbsValidation(nodes, nextEdges, { updateStatusMessage: true });
-    setStatus(`🔗 [${sourceLabel}]와 [${targetLabel}] 노드를 연결했습니다.`);
-  }, [connectSuggestion, edges, nodes, setEdges, runWbsValidation]);
+    await runWbsValidation(nextNodes, nextEdges, { updateStatusMessage: false });
+
+    const parts = [];
+    if (sourceNodeId && sourceLabel) parts.push(`[${sourceLabel}]와 연결`);
+    if (recommendedStartWeek) {
+      const weekLabel =
+        recommendedStartWeek === recommendedEndWeek
+          ? `${recommendedStartWeek}주차`
+          : `${recommendedStartWeek}~${recommendedEndWeek}주차`;
+      parts.push(`${weekLabel}로 일정 반영`);
+    }
+    setStatus(`✅ [${targetLabel}] ${parts.join(' 및 ')} 완료했습니다.`);
+  }, [connectSuggestion, edges, nodes, setNodes, setEdges, runWbsValidation]);
 
   useEffect(() => {
     let isMounted = true;
@@ -655,7 +720,7 @@ function CanvasContent({ project, onGoHome }) {
       id: newNodeId,
       type: 'task',
       position: {
-        x: parentPos.x + 260,
+        x: getWeekColumnCenterX(nextWeek),
         y: parentPos.y + 40,
       },
       data: {
@@ -664,6 +729,7 @@ function CanvasContent({ project, onGoHome }) {
         description: chosenOption.description,
         tools: chosenOption.tools || chosenOption.recommended_tools || [chosenOption.title.split(' ')[0]],
         checklist: [`${chosenOption.title} 환경 설정 및 스키마 검증`],
+        checklistChecked: [false],
         startWeek: nextWeek,
         endWeek: nextWeek,
         stage: selectedGateNode.data?.stage || '개발',
@@ -721,7 +787,8 @@ function CanvasContent({ project, onGoHome }) {
         isDraft: true,
         description: '사용자가 직접 추가한 작업입니다.',
         tools: [],
-        checklist: []
+        checklist: [],
+        checklistChecked: []
       } 
     }, getNodes());
 
@@ -877,7 +944,7 @@ function CanvasContent({ project, onGoHome }) {
     setGhRepoFull(`${owner}/${repo}`);
 
     setIsSyncing(true);
-    setStatus('GitHub 저장소에서 이슈 상태를 동기화하는 중입니다...');
+    setStatus('GitHub 저장소에서 이슈 상태 및 체크리스트를 동기화하는 중입니다...');
     try {
       const res = await fetch('http://localhost:8000/api/github/sync', {
         method: 'POST',
@@ -907,6 +974,33 @@ function CanvasContent({ project, onGoHome }) {
               : matched.assignee
               ? '진행'
               : n.data?.status || '대기';
+
+          const ghItems = Array.isArray(matched.checklist_items) ? matched.checklist_items : [];
+          const existingChecklist = Array.isArray(n.data?.checklist) ? n.data.checklist : [];
+          const existingChecked = Array.isArray(n.data?.checklistChecked) ? n.data.checklistChecked : [];
+
+          let nextChecklist = existingChecklist;
+          let nextChecklistChecked = existingChecked;
+
+          if (ghItems.length > 0) {
+            const ghMap = new Map(ghItems.map((c) => [c.text.trim(), Boolean(c.completed)]));
+            const mergedTexts = [...ghItems.map((c) => c.text.trim())];
+
+            existingChecklist.forEach((txt) => {
+              const cleanTxt = String(txt || '').trim();
+              if (cleanTxt && !ghMap.has(cleanTxt)) {
+                mergedTexts.push(cleanTxt);
+              }
+            });
+
+            nextChecklist = mergedTexts;
+            nextChecklistChecked = mergedTexts.map((txt, i) =>
+              ghMap.has(txt) ? ghMap.get(txt) : Boolean(existingChecked[i])
+            );
+          } else if (matched.state === 'closed' && existingChecklist.length > 0) {
+            nextChecklistChecked = existingChecklist.map(() => true);
+          }
+
           updatedCount += 1;
           return {
             ...n,
@@ -916,12 +1010,14 @@ function CanvasContent({ project, onGoHome }) {
               assignee: matched.assignee || n.data?.assignee || '미정',
               githubIssueNumber: matched.issue_number,
               githubIssueUrl: matched.html_url,
+              checklist: nextChecklist,
+              checklistChecked: nextChecklistChecked,
             },
           };
         })
       );
       setIsSyncModalOpen(false);
-      setStatus(`GitHub 동기화 완료! 총 ${updatedCount}개 작업의 진행 상태를 반영했습니다.`);
+      setStatus(`GitHub 동기화 완료! 총 ${updatedCount}개 작업의 상태 및 체크리스트를 반영했습니다.`);
     } catch (err) {
       console.error(err);
       setStatus(`GitHub 상태 동기화 실패: ${err.message}`);
@@ -939,6 +1035,21 @@ function CanvasContent({ project, onGoHome }) {
       setIsSyncModalOpen(true);
     }
   };
+
+  const quickButtonLabel = useMemo(() => {
+    if (!connectSuggestion) return '';
+    const { sourceLabel, recommendedStartWeek, recommendedEndWeek } = connectSuggestion;
+    const weekText = recommendedStartWeek
+      ? recommendedStartWeek === recommendedEndWeek
+        ? `${recommendedStartWeek}주차`
+        : `${recommendedStartWeek}~${recommendedEndWeek}주차`
+      : '';
+
+    if (sourceLabel && weekText) return `🔗 [${sourceLabel}] 연결 + ${weekText} 적용`;
+    if (sourceLabel) return `🔗 [${sourceLabel}]와 바로 연결`;
+    if (weekText) return `📅 ${weekText}로 바로 변경`;
+    return '';
+  }, [connectSuggestion]);
 
   return (
     <main ref={canvasRef} className="canvas-shell" aria-label="WBS 편집 캔버스">
@@ -1106,7 +1217,7 @@ function CanvasContent({ project, onGoHome }) {
           }}
         >
           <span>{status}</span>
-          {connectSuggestion && (
+          {connectSuggestion && quickButtonLabel && (
             <button
               type="button"
               onClick={handleQuickConnect}
@@ -1122,7 +1233,7 @@ function CanvasContent({ project, onGoHome }) {
                 whiteSpace: 'nowrap',
               }}
             >
-              🔗 [{connectSuggestion.sourceLabel}]와 바로 연결
+              {quickButtonLabel}
             </button>
           )}
         </div>
@@ -1142,6 +1253,10 @@ function CanvasContent({ project, onGoHome }) {
               n.id === id
                 ? {
                     ...n,
+                    position: {
+                      ...n.position,
+                      x: getWeekColumnCenterX(data.startWeek),
+                    },
                     data: {
                       ...data,
                       hasError: false,
@@ -1177,6 +1292,8 @@ function CanvasContent({ project, onGoHome }) {
 
             let aiInvalid = false;
             let aiMsg = '';
+            let recStartWeek = null;
+            let recEndWeek = null;
 
             try {
               const aiRes = await checkNodeScheduleWithAi({
@@ -1187,6 +1304,18 @@ function CanvasContent({ project, onGoHome }) {
                 edges,
               });
 
+              const parsedStart = Number(aiRes.recommended_start_week);
+              const parsedEnd = Number(aiRes.recommended_end_week ?? parsedStart);
+              if (
+                Number.isInteger(parsedStart) &&
+                parsedStart >= 1 &&
+                parsedStart <= maxWeek &&
+                (parsedStart !== data.startWeek || parsedEnd !== data.endWeek)
+              ) {
+                recStartWeek = parsedStart;
+                recEndWeek = Math.min(maxWeek, Math.max(parsedStart, parsedEnd));
+              }
+
               if (!aiRes.is_fit) {
                 aiInvalid = true;
                 aiMsg = aiRes.message;
@@ -1196,19 +1325,58 @@ function CanvasContent({ project, onGoHome }) {
               console.error('AI 노드 검토 실패:', err);
             }
 
-            const hasIncomingEdge = edges.some((e) => e.target === id);
-            if (!hasIncomingEdge) {
-              const prevNode = findBestPredecessor(editedNode, nodesAfterRule, edges);
-              if (prevNode) {
-                setConnectSuggestion({
-                  targetNodeId: id,
-                  targetLabel: editedNode.data?.label || id,
-                  sourceNodeId: prevNode.id,
-                  sourceLabel: prevNode.data?.label || prevNode.id,
-                });
-              } else {
-                setConnectSuggestion(null);
-              }
+            try {
+              const guideRes = await fetchNodeGuideWithAi({
+                projectIdea: project.idea,
+                totalWeeks: maxWeek,
+                targetNode: editedNode,
+                existingNodes: nodesAfterRule,
+              });
+
+              setNodes((prev) =>
+                prev.map((n) => {
+                  if (n.id !== id) return n;
+                  const nextChecklist =
+                    Array.isArray(guideRes.checklist) && guideRes.checklist.length > 0
+                      ? guideRes.checklist
+                      : n.data?.checklist || [];
+                  return {
+                    ...n,
+                    data: {
+                      ...n.data,
+                      description: guideRes.description || n.data?.description || '',
+                      tools: Array.isArray(guideRes.tools) && guideRes.tools.length > 0
+                        ? guideRes.tools
+                        : n.data?.tools || [],
+                      checklist: nextChecklist,
+                      checklistChecked: nextChecklist.map((_, idx) => Boolean(n.data?.checklistChecked?.[idx])),
+                    },
+                  };
+                })
+              );
+            } catch (err) {
+              console.error('사이드패널 가이드 생성 실패:', err);
+            }
+
+     const hasIncomingEdge = edges.some((e) => e.target === id);
+            const prevNode = !hasIncomingEdge
+              ? findBestPredecessor(editedNode, nodesAfterRule, edges, recStartWeek)
+              : null;
+
+            const canShowSuggestion =
+              !ruleInvalid &&
+              (!aiInvalid || Boolean(recStartWeek)) &&
+              (prevNode || recStartWeek);
+
+            if (canShowSuggestion) {
+              setConnectSuggestion({
+                targetNodeId: id,
+                targetLabel: editedNode.data?.label || id,
+                sourceNodeId: prevNode?.id || null,
+                sourceLabel: prevNode?.data?.label || null,
+                recommendedStartWeek: recStartWeek,
+                recommendedEndWeek: recEndWeek,
+              });
             } else {
               setConnectSuggestion(null);
             }
@@ -1218,17 +1386,61 @@ function CanvasContent({ project, onGoHome }) {
             } else if (ruleInvalid) {
               setStatus(`⚠️ 오류 감지: ${ruleMsg}`);
             } else {
-              setStatus('✅ 노드 검증이 완료되었습니다.');
+              setStatus('✅ 노드 검증 및 사이드패널 가이드 생성이 완료되었습니다.');
             }
-          }} 
+          }}
         />
       )}
 
       <SidePanel
-        node={selectedSideNode}
-        isOpen={isSidePanelOpen}
-        onClose={() => setIsSidePanelOpen(false)}
-      />
+  node={selectedSideNode}
+  isOpen={isSidePanelOpen}
+  onClose={() => setIsSidePanelOpen(false)}
+  onUpdateChecklist={async (targetNodeId, nextChecklist, nextChecked) => {
+    let targetGithubIssueNumber = null;
+
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (n.id !== targetNodeId) return n;
+        targetGithubIssueNumber = n.data?.githubIssueNumber || null;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            checklist: nextChecklist,
+            checklistChecked: nextChecked,
+          },
+        };
+      })
+    );
+
+    const savedToken = (localStorage.getItem('tt_gh_token') || ghToken || '').trim();
+    const savedRepo = (localStorage.getItem('tt_gh_repo') || ghRepoFull || '')
+      .trim()
+      .replace('https://github.com/', '')
+      .replace(/\.git$/, '');
+
+    if (targetGithubIssueNumber && savedToken && savedRepo.includes('/')) {
+      const [owner, repo] = savedRepo.split('/').filter(Boolean);
+      try {
+        await fetch('http://localhost:8000/api/github/sync-checklist', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: savedToken,
+            owner,
+            repo,
+            issue_number: Number(targetGithubIssueNumber),
+            checklist: nextChecklist,
+            checklist_checked: nextChecked,
+          }),
+        });
+      } catch (err) {
+        console.warn('GitHub 이슈 체크리스트 역동기화 실패:', err);
+      }
+    }
+  }}
+/>
 
       <BranchModal
         isOpen={isBranchModalOpen}

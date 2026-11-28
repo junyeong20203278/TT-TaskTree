@@ -1,4 +1,4 @@
-"""Google Gemini 비동기 클라이언트 (실제 가용 모델 자동 감지, 속도 최적화 및 폴백 체인)."""
+"""Google Gemini 비동기 클라이언트 (404 모델 제거, 가용 모델 캐싱 및 속도 최적화)."""
 
 import asyncio
 import json
@@ -14,22 +14,17 @@ from pydantic import BaseModel, ValidationError
 
 from ai.exceptions import AIGenerationFailedError, BedrockAPIError
 
-# Google GenAI 내부 잡다한 경고 로그 억제
 logging.getLogger("google.genai").setLevel(logging.ERROR)
 
 T = TypeVar("T", bound=BaseModel)
 
-# 속도와 안정성이 우수한 텍스트/JSON 생성용 후보 모델 우선순위
+# 응답 속도가 빠른 최신 별칭 위주 후보 목록
 RECOMMENDED_CANDIDATES = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-    "gemini-2.5-pro",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
 ]
 
-# TTS / 오디오 / 이미지 / 영상 / 임베딩 등 텍스트 JSON 검증에 부적합한 모델 키워드
+# 텍스트/JSON 생성에 부적합한 모델 키워드
 EXCLUDED_MODEL_KEYWORDS = (
     "tts",
     "audio",
@@ -49,8 +44,16 @@ def _is_text_generation_model(model_name: str) -> bool:
     return "flash" in lower or "pro" in lower
 
 
+def _rank_models(candidates: List[str]) -> List[str]:
+    """빠른 응답을 위해 flash 계열을 앞에 배치."""
+    flashes = [m for m in candidates if "flash" in m.lower()]
+    pros = [m for m in candidates if "pro" in m.lower() and m not in flashes]
+    others = [m for m in candidates if m not in flashes and m not in pros]
+    return flashes + pros + others
+
+
 class LLMClient:
-    """Google Gemini 비동기 클라이언트 + 가용 모델 자동 폴백 래퍼."""
+    """Google Gemini 비동기 클라이언트 + 고속 폴백 래퍼."""
 
     def __init__(
         self,
@@ -78,7 +81,7 @@ class LLMClient:
         self._available_models: Optional[List[str]] = None
 
     def _get_supported_models(self) -> List[str]:
-        """현재 API 키와 SDK 버전에서 실제 지원되는 텍스트 generateContent 모델 목록 필터링."""
+        """현재 API 키와 SDK에서 사용 가능한 텍스트 generateContent 모델 목록(캐시 적용)."""
         if self._available_models is not None:
             return self._available_models
 
@@ -89,15 +92,17 @@ class LLMClient:
                 if "generateContent" in getattr(m, "supported_generation_methods", ["generateContent"])
                 and _is_text_generation_model(m.name.replace("models/", ""))
             ]
-            matched = [m for m in self.model_list if m in server_models]
-            others = [m for m in server_models if m not in matched]
+            ranked_server = _rank_models(server_models)
+            matched = [m for m in self.model_list if m in ranked_server]
+            others = [m for m in ranked_server if m not in matched]
 
             final_list = matched + others
-            self._available_models = final_list if final_list else self.model_list
+            self._available_models = final_list if final_list else _rank_models(self.model_list)
             print(f"[LLM] 실제 가용 모델 확인 완료: {self._available_models[:5]}")
         except Exception as e:
             print(f"[LLM] 모델 목록 자동 조회 생략 (기본 리스트 사용): {e}")
-            self._available_models = [m for m in self.model_list if _is_text_generation_model(m)] or self.model_list
+            filtered = [m for m in self.model_list if _is_text_generation_model(m)] or self.model_list
+            self._available_models = _rank_models(filtered)
 
         return self._available_models
 
@@ -117,7 +122,7 @@ class LLMClient:
             "system_instruction": system_instruction,
             "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
-        if disable_thinking and "2.5" in model_id:
+        if disable_thinking and ("3." in model_id or "2.5" in model_id):
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         return types.GenerateContentConfig(**config_kwargs)
 
@@ -171,7 +176,6 @@ class LLMClient:
                     error_msg = str(e)
                     if "Thinking is not enabled" in error_msg and disable_thinking:
                         disable_thinking = False
-                        print(f"[LLM 재시도] {model_id}: thinking_budget=0 미지원 모델이라 기본 설정으로 재시도합니다.")
                         last_exception = e
                         continue
 
@@ -187,7 +191,7 @@ class LLMClient:
                     print(f"[LLM 재시도] {model_id} (시도 {attempt + 1}/{max_retries + 1}): {e}")
                     last_exception = e
                     if attempt < max_retries:
-                        await asyncio.sleep(0.6 * (attempt + 1))
+                        await asyncio.sleep(0.3)
 
                 except (ValidationError, json.JSONDecodeError) as e:
                     print(f"[LLM 스키마/잘림 에러] {model_id}: {e}")

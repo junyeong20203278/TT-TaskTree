@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 
-export default function SidePanel({ node, isOpen, onClose }) {
-  const [checkedMap, setCheckedMap] = useState({});
-  const [customItems, setCustomItems] = useState([]);
+export default function SidePanel({ node, isOpen, onClose, onUpdateChecklist }) {
   const [newItemText, setNewItemText] = useState('');
   const [copied, setCopied] = useState(false);
   const [branchCopied, setBranchCopied] = useState(false);
@@ -10,8 +8,6 @@ export default function SidePanel({ node, isOpen, onClose }) {
   const nodeId = node?.id;
 
   useEffect(() => {
-    setCheckedMap({});
-    setCustomItems([]);
     setNewItemText('');
     setCopied(false);
     setBranchCopied(false);
@@ -27,11 +23,21 @@ export default function SidePanel({ node, isOpen, onClose }) {
     description = '상세 설명이 등록되지 않았습니다.',
     tools = [],
     checklist = [],
+    checklistChecked = [],
     isMilestone = false,
     githubIssueNumber = null,
     githubIssueUrl = null,
     githubBranchName = null,
   } = node?.data || {};
+
+  const normalizedChecklist = useMemo(
+    () => (Array.isArray(checklist) ? checklist : []),
+    [checklist]
+  );
+
+  const normalizedChecked = useMemo(() => {
+    return normalizedChecklist.map((_, idx) => Boolean(checklistChecked?.[idx]));
+  }, [normalizedChecklist, checklistChecked]);
 
   // "[1단계: ...] ... [2단계: ...] ..." 형태의 설명을 단계별 배열로 자동 파싱
   const executionSteps = useMemo(() => {
@@ -48,30 +54,38 @@ export default function SidePanel({ node, isOpen, onClose }) {
     return matches;
   }, [description]);
 
-  const allChecklist = useMemo(
-    () => [...(checklist || []), ...customItems],
-    [checklist, customItems]
-  );
-
   const completedCount = useMemo(
-    () => allChecklist.filter((_, idx) => Boolean(checkedMap[idx])).length,
-    [allChecklist, checkedMap]
+    () => normalizedChecked.filter(Boolean).length,
+    [normalizedChecked]
   );
 
   const progressPercent =
-    allChecklist.length > 0 ? Math.round((completedCount / allChecklist.length) * 100) : 0;
+    normalizedChecklist.length > 0
+      ? Math.round((completedCount / normalizedChecklist.length) * 100)
+      : 0;
 
   if (!isOpen || !node) return null;
 
+  const commitChecklist = (nextChecklist, nextChecked) => {
+    if (onUpdateChecklist) {
+      onUpdateChecklist(node.id, nextChecklist, nextChecked);
+    }
+  };
+
   const toggleCheck = (idx) => {
-    setCheckedMap((prev) => ({ ...prev, [idx]: !prev[idx] }));
+    const nextChecked = normalizedChecklist.map((_, i) =>
+      i === idx ? !normalizedChecked[i] : normalizedChecked[i]
+    );
+    commitChecklist(normalizedChecklist, nextChecked);
   };
 
   const handleAddChecklist = (e) => {
     e.preventDefault();
     const trimmed = newItemText.trim();
     if (!trimmed) return;
-    setCustomItems((prev) => [...prev, trimmed]);
+    const nextChecklist = [...normalizedChecklist, trimmed];
+    const nextChecked = [...normalizedChecked, false];
+    commitChecklist(nextChecklist, nextChecked);
     setNewItemText('');
   };
 
@@ -90,7 +104,6 @@ export default function SidePanel({ node, isOpen, onClose }) {
     }
   };
 
-  // 바로 복사해서 Notion / GitHub Issue / README에 붙여넣을 수 있는 실무 템플릿
   const markdownTemplate = `## [${startWeek}주차] ${label}
 - **담당 파트**: ${String(stage).toUpperCase()} (담당자: ${assignee})
 - **추천 기술 스택**: ${tools.length > 0 ? tools.join(', ') : '프로젝트 표준 스택'}
@@ -99,7 +112,9 @@ export default function SidePanel({ node, isOpen, onClose }) {
 ${description}
 
 ### 완료 기준 (Definition of Done)
-${allChecklist.map((item) => `- [ ] ${item}`).join('\n')}
+${normalizedChecklist
+  .map((item, idx) => `- [${normalizedChecked[idx] ? 'x' : ' '}] ${item}`)
+  .join('\n')}
 `;
 
   const handleCopyTemplate = async () => {
@@ -327,14 +342,14 @@ ${allChecklist.map((item) => `- [ ] ${item}`).join('\n')}
           )}
         </section>
 
-        {/* 섹션 C: 완료 체크리스트 (진행률 바 + 사용자 항목 추가) */}
+        {/* 섹션 C: 완료 체크리스트 (진행률 바 + 사용자 항목 추가 + GitHub 동기화) */}
         <section style={{ marginBottom: '22px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
             <h3 style={{ fontSize: '13px', fontWeight: 700, color: '#334155', margin: 0 }}>
               ✅ 완료 체크리스트 (DoD)
             </h3>
             <span style={{ fontSize: '12px', fontWeight: 700, color: progressPercent === 100 ? '#16a34a' : '#2563eb' }}>
-              {completedCount}/{allChecklist.length} ({progressPercent}%)
+              {completedCount}/{normalizedChecklist.length} ({progressPercent}%)
             </span>
           </div>
 
@@ -358,10 +373,10 @@ ${allChecklist.map((item) => `- [ ] ${item}`).join('\n')}
             />
           </div>
 
-          {allChecklist.length > 0 ? (
+          {normalizedChecklist.length > 0 ? (
             <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 10px 0' }}>
-              {allChecklist.map((item, idx) => {
-                const isDone = Boolean(checkedMap[idx]);
+              {normalizedChecklist.map((item, idx) => {
+                const isDone = Boolean(normalizedChecked[idx]);
                 return (
                   <li
                     key={idx}
@@ -382,12 +397,12 @@ ${allChecklist.map((item) => `- [ ] ${item}`).join('\n')}
                   >
                     <input
                       type="checkbox"
-                      id={`side-chk-${idx}`}
+                      id={`side-chk-${nodeId}-${idx}`}
                       checked={isDone}
                       onChange={() => toggleCheck(idx)}
                       style={{ marginTop: '3px', cursor: 'pointer' }}
                     />
-                    <label htmlFor={`side-chk-${idx}`} style={{ cursor: 'pointer', flex: 1 }}>
+                    <label htmlFor={`side-chk-${nodeId}-${idx}`} style={{ cursor: 'pointer', flex: 1 }}>
                       {item}
                     </label>
                   </li>
